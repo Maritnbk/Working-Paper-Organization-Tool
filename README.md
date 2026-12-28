@@ -1,102 +1,209 @@
 # 底稿资料整理工具
 
-把指定文件/文件夹中的 Excel、图片、PDF 转换排版，Word 原样复制，并保持原目录层级与自然顺序。
+**Working Paper Organization Tool**
 
-## 使用（单文件）
+面向审计底稿的资料批量整理工具：Excel 自动排版，图片与 PDF 转换为 A4，Word 原样复制，并保持原文件夹层级和自然顺序。
 
-```bash
-python3 底稿资料整理.py <目标文件或文件夹> [-o 输出目录] [选项]
-```
+## 功能概览
 
-- 默认输出到 `{输入目录}-已排版/`，可用 `-o` 指定。
-- Excel（.xls/.xlsx）输出 `原名称-已排版.xlsx`；
-- 图片（jpg/jpeg/png/bmp/tif/tiff/webp/gif）逐张输出 `原名称-已排版.pdf`；
-- PDF 逐页放入 A4 竖向输出 `原名称-已排版.pdf`；
-- Word（doc/docx/docm/dot/dotx/rtf/odt）不转换，原样复制并保持原名；
-- 其它类型跳过并在汇总中报告；
-- 横向图片/PDF 默认顺时针旋转 90°，可用 `--no-rotate` 关闭；
-- `--dry-run` 只列出计划，不写文件；`-q` 只输出错误与汇总。
+- **Excel 自动排版**：读取 `.xls` / `.xlsx`，输出 `原名称-已排版.xlsx`。包含去底色、统一字体与边框、金额/百分比格式、A4 打印布局、表头重复、行高与文字遮挡处理等规则。
+- **图片转 PDF**：支持 `.jpg` / `.jpeg` / `.png` / `.bmp` / `.tif` / `.tiff` / `.webp` / `.gif`，逐张放入 A4 竖向页面，输出 `原名称-已排版.pdf`。
+- **PDF 转 A4**：将源 PDF 的每一页放入 A4 竖向页面，输出 `原名称-已排版.pdf`。
+- **Word 不转换**：`.doc` / `.docx` / `.docm` / `.dot` / `.dotx` / `.rtf` / `.odt` 原样复制，保持原文件名。
+- **保留目录结构**：文件夹输入时按原目录层级镜像输出；文件和文件夹使用自然排序。
+- **默认输出位置**：未指定输出目录时，自动生成 `{输入目录}-已排版/`，不修改原文件。
+- **横向内容处理**：横向图片和 PDF 页面默认顺时针旋转 90° 后放入 A4 竖向页面，可用 `--no-rotate` 关闭。
+- **图形界面**：提供 Windows 单文件版，包含圆角卡片界面、实时日志、进度条和独立说明弹窗。
+- **安全处理**：不覆盖原文件；重名时自动追加 `_2`、`_3`；跳过隐藏文件、`~$` 临时文件和已有的 `-已排版` 输出文件。
 
-依赖：lxml、PyMuPDF、Pillow、xlrd、xlwt（可放在脚本同目录 `.pylibs/` 免安装）。
+## 下载与使用
 
-兼容性说明：
-- 扩展名为 `.xls`、实际内容为 xlsx（ZIP 容器）的文件会自动按 xlsx 处理；
-- Windows 上文件替换/临时文件清理遇到杀毒或索引短暂占用时会自动重试；
-- `.pylibs/` 为 Linux 构建时，Windows 会自动跳过它并改用系统已安装依赖。
+### Windows 图形界面（免安装）
 
-## Windows 图形界面（免安装）
+从 [Releases](https://github.com/Maritnbk/Working-Paper-Organization-Tool/releases/latest) 下载 `Working-Paper-Organization-Tool-v*.exe`，双击运行即可，不需要安装 Python 或其它依赖。
 
-Windows 单文件版可从本仓库的 Releases 下载（本地构建产物位于 `dist/底稿资料整理.exe`，不纳入 Git 仓库），双击即可使用，不需要安装 Python 或其它依赖：
+界面操作：
 
-- 选择单个文件或文件夹，输出目录留空时自动使用默认的 `-已排版` 目录；
-- 可勾选“横向图片 / PDF 顺时针旋转 90°”和“仅预览（不写入文件）”；
-- 运行日志实时显示，完成后可直接打开输出目录；
-- 程序图标来自 `icon/icon.png`，exe 使用多尺寸 `icon/icon.ico`。
+1. 点击“选择文件”或“选择文件夹”，指定要整理的资料。
+2. 输出目录可留空，默认输出到输入目录同级的 `-已排版` 目录。
+3. 按需勾选“横向图片 / PDF 顺时针旋转 90°”或“仅预览（不写入文件）”。
+4. 点击“开始整理”，日志会实时显示处理进度。
+5. 完成后可点击“打开输出目录”。
 
-图形界面源码在 `gui_app.py`，无界面自检：
+侧栏的“转换规则”和“关于工具”会打开独立弹窗，不会切换当前工作台。
+
+图形界面源码位于 [gui_app.py](gui_app.py)。无界面自检命令：
 
 ```bash
 底稿资料整理.exe --selftest <输入> <输出目录> <日志文件>
 ```
 
-## 重新打包 Windows 应用
-
-在 Windows 的 Python 环境中安装 PyInstaller 和运行依赖后，在项目根目录执行：
+### 命令行（单文件版）
 
 ```bash
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name "底稿资料整理" --icon "icon/icon.ico" --add-data "icon/icon.png;." --paths src --hidden-import xlrd --hidden-import xlrd.compdoc --hidden-import xlrd.biffh --hidden-import xlrd.formula --hidden-import xlwt --hidden-import fitz --hidden-import lxml.etree gui_app.py
+python3 底稿资料整理.py <目标文件或文件夹> [-o 输出目录] [选项]
 ```
+
+支持一次传入多个目标：
+
+```bash
+python3 底稿资料整理.py "资料A" "资料B" -o "输出目录"
+```
+
+常用选项：
+
+| 选项 | 说明 |
+|---|---|
+| `-o, --output DIR` | 指定输出根目录；未指定时默认使用 `{输入目录}-已排版` |
+| `--no-rotate` | 不把横向图片 / PDF 顺时针旋转 90° |
+| `--max-image-px N` | 图片最长边像素上限，默认 `3000` |
+| `--margin MM` | PDF 页边距，单位毫米，默认 `12` |
+| `--dry-run` | 只列出处理计划，不写入文件 |
+| `-q, --quiet` | 只输出错误与最终汇总 |
+| `--version` | 显示版本号 |
+
+示例：
+
+```bash
+# 处理整个文件夹
+python3 底稿资料整理.py "审计资料" -o "审计资料-已排版"
+
+# 只预览处理计划
+python3 底稿资料整理.py "审计资料" --dry-run
+
+# 保留横向页面方向
+python3 底稿资料整理.py "审计资料" --no-rotate
+
+# 指定 PDF 页边距和图片尺寸上限
+python3 底稿资料整理.py "审计资料" --margin 15 --max-image-px 2500
+```
+
+## 处理规则
+
+| 输入类型 | 支持扩展名 | 输出 | 说明 |
+|---|---|---|---|
+| Excel | `.xls`、`.xlsx` | `原名称-已排版.xlsx` | 自动排版；`.xls` 输入也会输出 `.xlsx` |
+| 图片 | `.jpg`、`.jpeg`、`.png`、`.bmp`、`.tif`、`.tiff`、`.webp`、`.gif` | `原名称-已排版.pdf` | 一张图片输出一页 A4 竖向 PDF |
+| PDF | `.pdf` | `原名称-已排版.pdf` | 源 PDF 每页放入一页 A4 竖向页面 |
+| Word | `.doc`、`.docx`、`.docm`、`.dot`、`.dotx`、`.rtf`、`.odt` | 保持原文件名 | 不转换，原样复制 |
+| 其他 | — | — | 跳过并在汇总中报告 |
+
+补充规则：
+
+- 输出文件保持源文件的相对目录结构，文件和目录按自然顺序处理（例如 `2` 排在 `10` 前面）。
+- 输出目录不能与输入目录相同。
+- 目标位置已有同名文件时，自动追加 `_2`、`_3` 等序号，不静默覆盖。
+- 隐藏文件、`~$` 开头的临时文件、名称以 `-已排版` 结尾的旧输出文件会被跳过。
+- 扩展名为 `.xls`、实际内容为 xlsx（ZIP 容器）的文件会自动按 xlsx 处理。
+- Windows 上替换文件或清理临时文件遇到杀毒/索引短暂占用时会自动重试。
+- Excel 排版细节和规则说明见 [src/excel_formatter/README.md](src/excel_formatter/README.md)。
+
+## 安装与依赖
+
+### 运行源码
+
+建议使用 Python 3.10 或更高版本：
+
+```bash
+python3 -m pip install lxml pymupdf pillow xlrd xlwt
+```
+
+依赖用途：
+
+- `lxml`：读写 Excel OOXML 结构
+- `PyMuPDF`：PDF 页面生成与读取
+- `Pillow`：图片方向、格式转换和缩放
+- `xlrd` / `xlwt`：旧版 `.xls` 读取与转换
+
+也可以把依赖安装到项目根目录的 `.pylibs/`，程序会自动识别：
+
+```bash
+python3 -m pip install --target .pylibs lxml pymupdf pillow xlrd xlwt
+```
+
+`.pylibs/` 属于本地依赖目录，不纳入 Git 仓库。
 
 ## 开发
 
+### 从源码运行
+
 ```bash
-# 直接运行源码包（自动把 src 和 .pylibs 加入路径）
+# 使用开发入口，自动加入 src 和可选的 .pylibs
 python3 开发入口.py <目标文件或文件夹> [选项]
 
-# 或
-PYTHONPATH=src:.pylibs python3 -m organizer <目标文件或文件夹> [选项]
+# 或者直接以模块方式运行
+PYTHONPATH=src python3 -m organizer <目标文件或文件夹> [选项]
 ```
 
-目录结构：
+### 项目结构
 
-```
-src/
-  excel_formatter/   # Excel 排版引擎（原 refs/excel 迁入）
-  organizer/         # 整理器：扫描、命名、转换器、调度、CLI
-    config.py        # 常量与扩展名
-    naming.py        # 自然排序、输出命名与去重
-    fs.py            # 权限放宽、原子复制
-    scanner.py       # 扫描输入与输出规划
-    pipeline.py      # 任务执行与统计
-    cli.py           # 命令行入口
-    converters/
-      excel.py       # 调用 excel_formatter
-      pdf.py         # PDF 转 A4
-      image.py       # 图片转 A4 PDF
-tools/
-  header_section.py      # 单文件头部
-  merge_excel.py         # 压平 src/excel_formatter
-  merge_organizer.py     # 压平 src/organizer
-  build_single_file.py   # 拼装根目录 底稿资料整理.py
-gui_app.py               # Windows 图形界面入口（PyInstaller 打包入口）
-tests/
-  excel/             # Excel 引擎测试
-  organizer/         # 整理器测试
-  test_build.py      # 构建链冒烟测试
+```text
+.
+├── 底稿资料整理.py          # 单文件构建产物，可直接运行
+├── 开发入口.py              # 源码开发入口
+├── gui_app.py               # Windows 图形界面入口
+├── icon/                    # 程序图标
+├── src/
+│   ├── excel_formatter/     # Excel 排版引擎
+│   └── organizer/           # 扫描、命名、转换器、调度、CLI
+│       └── converters/      # Excel / 图片 / PDF 转换器
+├── tools/
+│   ├── build_single_file.py # 拼装根目录单文件
+│   ├── merge_excel.py       # 压平 Excel 引擎
+│   ├── merge_organizer.py   # 压平整理器
+│   └── header_section.py    # 单文件头部
+├── tests/
+│   ├── excel/               # Excel 引擎测试
+│   ├── organizer/           # 整理器测试
+│   └── test_build.py        # 构建链冒烟测试
+├── 界面预览.png
+├── 弹窗预览.png
+├── README.md
+└── .gitignore
 ```
 
-## 构建单文件
+`dist/`、`build/`、`.pylibs/` 和 `*.spec` 为本地构建或依赖产物，已通过 `.gitignore` 排除。
+
+### 构建单文件版
 
 ```bash
 python3 tools/build_single_file.py
 ```
 
-会从源码重新生成根目录的 `底稿资料整理.py`。
+命令会从 `src/` 重新生成根目录的 `底稿资料整理.py`。
 
-## 运行测试
+### 重新打包 Windows 图形界面
+
+在 Windows 上安装 PyInstaller 和运行依赖后，在项目根目录执行：
 
 ```bash
-PYTHONPATH=src:.pylibs python3 -m unittest discover -s tests -t . -p 'test_*.py'
+python -m PyInstaller --noconfirm --clean --onefile --windowed ^
+  --name "底稿资料整理" ^
+  --icon "icon/icon.ico" ^
+  --add-data "icon/icon.png;." ^
+  --paths src ^
+  --hidden-import xlrd ^
+  --hidden-import xlrd.compdoc ^
+  --hidden-import xlrd.biffh ^
+  --hidden-import xlrd.formula ^
+  --hidden-import xlwt ^
+  --hidden-import fitz ^
+  --hidden-import lxml.etree ^
+  gui_app.py
 ```
 
-Excel 测试依赖 `测试文件/` 样例（不随仓库分发），缺少时相关用例自动跳过。
+构建产物位于 `dist/底稿资料整理.exe`。Git 仓库不提交该文件，发布时作为 Release 附件上传。
+
+## 测试
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -t . -p 'test_*.py'
+```
+
+当前测试覆盖 Excel 排版规则、整理器扫描与命名、CLI、图片/PDF 转换和构建链。Excel 端到端测试依赖本地 `测试文件/` 样例目录（样例不随仓库分发）；缺少样例时相关用例会自动跳过，其余单元测试仍会执行。
+
+## 参考与说明
+
+- Excel 排版逻辑参考 [Excel-Report-Formatting-Tool](https://github.com/Maritnbk/Excel-Report-Formatting-Tool)。
+- 图片/PDF 转换与整理流程参考 [Audit-Working-Paper-Organization-Tool](https://github.com/Maritnbk/Audit-Working-Paper-Organization-Tool)。
+- 本工具不修改源文件；PDF/图片转换不包含 OCR，Word 文件只做原样复制。
