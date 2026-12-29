@@ -6671,32 +6671,61 @@ APP_VERSION = '1.1.0'
 
 # ===== 整理器模块：updater.py =====
 import json
+import hashlib
 import os
 import re
 import ssl
+import subprocess
+import sys
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 REPO = 'Maritnbk/Working-Paper-Organization-Tool'
 RELEASES_API_URL = f'https://api.github.com/repos/{REPO}/releases/latest'
 RELEASES_PAGE_URL = f'https://github.com/{REPO}/releases/latest'
 REQUEST_TIMEOUT = 8.0
 MAX_RESPONSE_BYTES = 1024 * 1024
 AUTO_CHECK_INTERVAL = 24 * 60 * 60
+DOWNLOAD_TIMEOUT = 30.0
+DOWNLOAD_CHUNK_SIZE = 64 * 1024
+MAX_CHECKSUM_BYTES = 256 * 1024
 STATE_DIR_NAME = 'WorkingPaperTool'
 STATE_FILE_NAME = 'update_state.json'
+UPDATE_DIR_NAME = 'WorkingPaperTool'
+UPDATE_SUBDIR = 'updates'
 _VERSION_RE = re.compile('^v?(\\d+)\\.(\\d+)\\.(\\d+)(?:[-+].*)?$')
+_SHA256_RE = re.compile('^[0-9a-f]{64}$')
 
 class UpdateCheckError(Exception):
     """检查更新失败；异常消息可直接展示给用户。"""
+
+class UpdateDownloadError(Exception):
+    """下载更新失败；异常消息可直接展示给用户。"""
+
+class UpdateDownloadCancelled(Exception):
+    """用户取消了更新下载。"""
+
+class UpdateInstallError(Exception):
+    """无法启动自替换安装程序；异常消息可直接展示给用户。"""
 
 @dataclass(frozen=True)
 class ReleaseAsset:
     name: str
     download_url: str
     size: int = 0
+    sha256: str = ''
+
+@dataclass(frozen=True)
+class DownloadResult:
+    path: Path
+    size: int
+    sha256: str
+    checksum_verified: bool = False
 
 @dataclass(frozen=True)
 class UpdateCheckResult:
@@ -6708,6 +6737,10 @@ class UpdateCheckResult:
     download_url: str = ''
     published_at: str = ''
     error: str | None = None
+    asset_name: str = ''
+    asset_size: int = 0
+    asset_sha256: str = ''
+    checksums_url: str = ''
 
 def parse_version(text: str) -> tuple[int, int, int] | None:
     """解析 v1.2.3 / 1.2.3，忽略 -beta / +build 后缀；非法返回 None。"""
@@ -6765,13 +6798,22 @@ def fetch_latest_release(timeout: float=REQUEST_TIMEOUT, opener=None, user_agent
         raise UpdateCheckError('更新信息格式异常。')
     return data
 
-def select_download_url(release: dict, latest_version: str) -> str:
-    """优先选择与版本匹配的 Windows exe 附件，否则回退 Release 页面。"""
+def _normalize_sha256(value: object) -> str:
+    """从 GitHub digest（sha256:...）或裸 SHA256 字符串中提取规范摘要。"""
+    if not isinstance(value, str):
+        return ''
+    text = value.strip().lower()
+    if text.startswith('sha256:'):
+        text = text[len('sha256:'):]
+    return text if _SHA256_RE.match(text) else ''
+
+def select_release_asset(release: dict, latest_version: str) -> ReleaseAsset | None:
+    """优先选择与版本匹配的 Windows exe 附件，否则选择第一个 exe。"""
     assets = release.get('assets')
     if not isinstance(assets, list):
         assets = []
     expected = f'Working-Paper-Organization-Tool-v{latest_version}.exe'.lower()
-    first_exe = ''
+    first_exe: ReleaseAsset | None = None
     for asset in assets:
         if not isinstance(asset, dict):
             continue
@@ -6779,12 +6821,36 @@ def select_download_url(release: dict, latest_version: str) -> str:
         url = str(asset.get('browser_download_url') or '')
         if not url:
             continue
+        size_value = asset.get('size')
+        size = size_value if isinstance(size_value, int) and (not isinstance(size_value, bool)) and (size_value >= 0) else 0
+        sha256 = _normalize_sha256(asset.get('digest')) or _normalize_sha256(asset.get('sha256'))
+        item = ReleaseAsset(name=name, download_url=url, size=size, sha256=sha256)
         if name.lower() == expected:
-            return url
-        if not first_exe and name.lower().endswith('.exe'):
-            first_exe = url
-    if first_exe:
-        return first_exe
+            return item
+        if first_exe is None and name.lower().endswith('.exe'):
+            first_exe = item
+    return first_exe
+
+def select_checksums_url(release: dict) -> str:
+    """查找 Release 中的 SHA256SUMS.txt 附件下载地址。"""
+    assets = release.get('assets')
+    if not isinstance(assets, list):
+        return ''
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get('name') or '').strip().lower()
+        if name in ('sha256sums.txt', 'sha256sums'):
+            url = str(asset.get('browser_download_url') or '')
+            if url:
+                return url
+    return ''
+
+def select_download_url(release: dict, latest_version: str) -> str:
+    """优先选择与版本匹配的 Windows exe 附件，否则回退 Release 页面。"""
+    asset = select_release_asset(release, latest_version)
+    if asset is not None:
+        return asset.download_url
     return str(release.get('html_url') or RELEASES_PAGE_URL)
 
 def build_result(current_version: str, release: dict) -> UpdateCheckResult:
@@ -6801,7 +6867,8 @@ def build_result(current_version: str, release: dict) -> UpdateCheckResult:
     body = release.get('body')
     release_notes = body if isinstance(body, str) else ''
     published_at = release.get('published_at')
-    return UpdateCheckResult(status=status, current_version=current_version, latest_version=latest_version, release_url=str(release.get('html_url') or RELEASES_PAGE_URL), release_notes=release_notes, download_url=select_download_url(release, latest_version), published_at=published_at if isinstance(published_at, str) else '')
+    asset = select_release_asset(release, latest_version)
+    return UpdateCheckResult(status=status, current_version=current_version, latest_version=latest_version, release_url=str(release.get('html_url') or RELEASES_PAGE_URL), release_notes=release_notes, download_url=asset.download_url if asset is not None else str(release.get('html_url') or RELEASES_PAGE_URL), published_at=published_at if isinstance(published_at, str) else '', asset_name=asset.name if asset is not None else '', asset_size=asset.size if asset is not None else 0, asset_sha256=asset.sha256 if asset is not None else '', checksums_url=select_checksums_url(release))
 
 def check_for_update(current_version: str, timeout: float=REQUEST_TIMEOUT, opener=None) -> UpdateCheckResult:
     """检查更新入口；任何失败都转成 status="error" 的结果，不向调用方抛异常。"""
@@ -6812,6 +6879,178 @@ def check_for_update(current_version: str, timeout: float=REQUEST_TIMEOUT, opene
     except Exception:
         return _error_result(current_version, '检查更新时发生未知错误。')
     return build_result(current_version, release)
+
+def updates_dir() -> Path:
+    """更新文件临时目录：%TEMP%\\WorkingPaperTool\\updates（其他平台为系统临时目录）。"""
+    return Path(tempfile.gettempdir()) / UPDATE_DIR_NAME / UPDATE_SUBDIR
+
+def parse_checksums(text: str) -> dict[str, str]:
+    """解析 SHA256SUMS 文本，返回“文件名（小写） -> SHA256”映射。"""
+    checksums: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#'):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, filename = parts
+        digest = digest.lower()
+        if not _SHA256_RE.match(digest):
+            continue
+        filename = filename.strip()
+        if filename.startswith('*'):
+            filename = filename[1:].strip()
+        filename = filename.replace('\\', '/').rsplit('/', 1)[-1].lower()
+        if filename:
+            checksums[filename] = digest
+    return checksums
+
+def fetch_checksum_file(url: str, timeout: float=REQUEST_TIMEOUT, opener=None, user_agent: str='WorkingPaperTool') -> str:
+    """下载 SHA256SUMS.txt 内容；失败时抛出 UpdateDownloadError。"""
+    try:
+        request = urllib.request.Request(url, headers={'User-Agent': user_agent})
+    except ValueError as exc:
+        raise UpdateDownloadError('校验文件下载地址无效。') from exc
+    open_url = opener or urllib.request.urlopen
+    try:
+        with open_url(request, timeout=timeout) as response:
+            raw = response.read(MAX_CHECKSUM_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        raise UpdateDownloadError(f'无法获取校验文件（HTTP {exc.code}）。') from exc
+    except ssl.SSLError as exc:
+        raise UpdateDownloadError('HTTPS 证书校验失败，请检查系统时间或网络代理。') from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise UpdateDownloadError('获取校验文件超时，请稍后重试。') from exc
+        raise UpdateDownloadError('无法获取校验文件，请检查网络后重试。') from exc
+    except TimeoutError as exc:
+        raise UpdateDownloadError('获取校验文件超时，请稍后重试。') from exc
+    except OSError as exc:
+        raise UpdateDownloadError('无法获取校验文件，请检查网络后重试。') from exc
+    if len(raw) > MAX_CHECKSUM_BYTES:
+        raise UpdateDownloadError('校验文件过大，无法解析。')
+    try:
+        return raw.decode('utf-8-sig')
+    except UnicodeDecodeError as exc:
+        raise UpdateDownloadError('校验文件格式异常。') from exc
+
+def _notify_progress(callback: Callable[[int, int], None] | None, downloaded: int, total: int) -> None:
+    if callback is None:
+        return
+    try:
+        callback(downloaded, total)
+    except Exception:
+        pass
+
+def _remove_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+def download_update(asset: ReleaseAsset, *, dest_dir: Path | None=None, dest_path: Path | None=None, checksums_url: str='', progress_callback: Callable[[int, int], None] | None=None, cancel_event: threading.Event | None=None, timeout: float=DOWNLOAD_TIMEOUT, opener=None, user_agent: str='WorkingPaperTool') -> DownloadResult:
+    """下载 Windows exe 更新包，校验大小与 SHA256，支持进度回调和取消。"""
+    filename = Path(asset.name).name
+    if not filename or filename != asset.name or (not filename.lower().endswith('.exe')):
+        raise UpdateDownloadError('更新文件名称无效。')
+    if not asset.download_url:
+        raise UpdateDownloadError('没有可用的下载地址。')
+    if dest_path is None:
+        base = Path(dest_dir) if dest_dir is not None else updates_dir()
+        dest_path = base / filename
+    else:
+        dest_path = Path(dest_path)
+        if dest_path.is_dir():
+            dest_path = dest_path / filename
+    if not dest_path.name:
+        raise UpdateDownloadError('更新文件保存路径无效。')
+    if cancel_event is not None and cancel_event.is_set():
+        raise UpdateDownloadCancelled('已取消下载。')
+    expected_sha = _normalize_sha256(asset.sha256)
+    if checksums_url:
+        checksum_text = fetch_checksum_file(checksums_url, timeout=REQUEST_TIMEOUT, opener=opener, user_agent=user_agent)
+        checksum = parse_checksums(checksum_text).get(filename.lower())
+        if not checksum:
+            raise UpdateDownloadError('校验文件未包含该更新文件，已取消下载。')
+        if expected_sha and checksum != expected_sha:
+            raise UpdateDownloadError('校验信息不一致，已取消下载。')
+        expected_sha = checksum
+    try:
+        request = urllib.request.Request(asset.download_url, headers={'User-Agent': user_agent})
+    except ValueError as exc:
+        raise UpdateDownloadError('下载地址无效。') from exc
+    open_url = opener or urllib.request.urlopen
+    part_path = dest_path.with_name(dest_path.name + '.part')
+    total = asset.size if asset.size > 0 else 0
+    downloaded = 0
+    digest = hashlib.sha256()
+    try:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        with open_url(request, timeout=timeout) as response:
+            headers = getattr(response, 'headers', None)
+            if total <= 0 and headers is not None:
+                try:
+                    header_size = int(headers.get('Content-Length', ''))
+                except (TypeError, ValueError):
+                    header_size = 0
+                if header_size > 0:
+                    total = header_size
+            _notify_progress(progress_callback, 0, total)
+            with part_path.open('wb') as handle:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise UpdateDownloadCancelled('已取消下载。')
+                    chunk = response.read(DOWNLOAD_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    downloaded += len(chunk)
+                    digest.update(chunk)
+                    if asset.size > 0 and downloaded > asset.size:
+                        raise UpdateDownloadError('下载文件大小超出预期，已取消。')
+                    _notify_progress(progress_callback, downloaded, total)
+                handle.flush()
+                os.fsync(handle.fileno())
+        if cancel_event is not None and cancel_event.is_set():
+            raise UpdateDownloadCancelled('已取消下载。')
+        if asset.size > 0 and downloaded != asset.size:
+            raise UpdateDownloadError('下载文件大小不匹配，请重试。')
+        actual_sha = digest.hexdigest()
+        if expected_sha and actual_sha != expected_sha:
+            raise UpdateDownloadError('下载文件校验失败，文件可能已损坏或被篡改，已删除。')
+        os.replace(part_path, dest_path)
+    except UpdateDownloadCancelled:
+        _remove_quietly(part_path)
+        raise
+    except UpdateDownloadError:
+        _remove_quietly(part_path)
+        raise
+    except urllib.error.HTTPError as exc:
+        _remove_quietly(part_path)
+        if exc.code in (403, 429):
+            raise UpdateDownloadError('下载请求过于频繁，请稍后再试。') from exc
+        if exc.code == 404:
+            raise UpdateDownloadError('更新文件不存在，可能已被移除。') from exc
+        raise UpdateDownloadError(f'下载失败：GitHub 返回错误（HTTP {exc.code}）。') from exc
+    except ssl.SSLError as exc:
+        _remove_quietly(part_path)
+        raise UpdateDownloadError('HTTPS 证书校验失败，请检查系统时间或网络代理。') from exc
+    except urllib.error.URLError as exc:
+        _remove_quietly(part_path)
+        if isinstance(exc.reason, TimeoutError):
+            raise UpdateDownloadError('下载超时，请稍后重试。') from exc
+        raise UpdateDownloadError('下载失败，请检查网络或稍后重试。') from exc
+    except TimeoutError as exc:
+        _remove_quietly(part_path)
+        raise UpdateDownloadError('下载超时，请稍后重试。') from exc
+    except OSError as exc:
+        _remove_quietly(part_path)
+        raise UpdateDownloadError('无法保存更新文件，请检查磁盘空间或目录权限。') from exc
+    except Exception as exc:
+        _remove_quietly(part_path)
+        raise UpdateDownloadError('下载更新时发生未知错误。') from exc
+    return DownloadResult(path=dest_path, size=downloaded, sha256=actual_sha, checksum_verified=bool(expected_sha))
 
 def state_path() -> Path:
     """本地状态文件路径：Windows 用 %APPDATA%，其他环境用用户目录。"""
@@ -6882,6 +7121,61 @@ def mark_checked(state: dict[str, object], checked_at: float | None=None, skippe
     if skipped_version:
         updated['skipped_version'] = skipped_version
     return updated
+
+def is_self_update_supported() -> bool:
+    """仅 Windows 下的 PyInstaller 打包版本支持应用内自替换。"""
+    return os.name == 'nt' and bool(getattr(sys, 'frozen', False))
+
+def can_write_install_dir(target: Path | None=None) -> bool:
+    """检查当前 exe 所在目录是否可写（避免在 Program Files 下强行提权）。"""
+    target_path = Path(target) if target is not None else Path(sys.executable)
+    parent = target_path.parent
+    if not parent.is_dir():
+        return False
+    try:
+        with tempfile.NamedTemporaryFile(prefix='.wpt_write_', dir=parent, delete=True):
+            return True
+    except OSError:
+        return False
+
+def build_update_script() -> str:
+    """生成自替换批处理脚本。
+
+    脚本只包含 ASCII 字符，路径通过环境变量传入，避免中文或空格路径在
+    不同系统代码页下被错误解析；所有路径引用都使用双引号。
+    """
+    lines = ['@echo off', 'setlocal EnableExtensions DisableDelayedExpansion', 'set "WPT_PID=%WPT_UPDATE_PID%"', 'set "WPT_TARGET=%WPT_UPDATE_TARGET%"', 'set "WPT_SOURCE=%WPT_UPDATE_SOURCE%"', 'set "WPT_LIST=%~dp0wait_%WPT_PID%.txt"', 'if not defined WPT_PID goto :failed', 'if not defined WPT_TARGET goto :failed', 'if not defined WPT_SOURCE goto :failed', ':wait', 'tasklist /FI "PID eq %WPT_PID%" /NH > "%WPT_LIST%" 2>nul', 'findstr /C:"%WPT_PID%" "%WPT_LIST%" >nul', 'if not errorlevel 1 (', '    ping -n 2 127.0.0.1 >nul', '    goto :wait', ')', 'del "%WPT_LIST%" >nul 2>&1', 'set /a WPT_ATTEMPTS=0', ':replace', 'copy /Y "%WPT_SOURCE%" "%WPT_TARGET%" >nul 2>&1', 'if not errorlevel 1 goto :launch', 'set /a WPT_ATTEMPTS=WPT_ATTEMPTS+1', 'if %WPT_ATTEMPTS% GEQ 30 goto :failed', 'ping -n 2 127.0.0.1 >nul', 'goto :replace', ':launch', 'start "" "%WPT_TARGET%"', 'del "%~f0" >nul 2>&1', 'exit /b 0', ':failed', 'if defined WPT_LIST del "%WPT_LIST%" >nul 2>&1', 'if defined WPT_TARGET start "" "%WPT_TARGET%"', 'del "%~f0" >nul 2>&1', 'exit /b 1']
+    return '\n'.join(lines) + '\n'
+
+def launch_update_installer(source: Path, *, target: Path | None=None, pid: int | None=None, script_dir: Path | None=None, popen=None) -> Path:
+    """生成并启动独立的更新脚本；调用方随后应退出当前应用。"""
+    if os.name != 'nt':
+        raise UpdateInstallError('应用内安装仅支持 Windows。')
+    source_path = Path(source)
+    if not source_path.is_file():
+        raise UpdateInstallError('更新文件不存在，请重新下载。')
+    target_path = Path(target) if target is not None else Path(sys.executable)
+    if not target_path.is_file():
+        raise UpdateInstallError('无法找到当前程序文件。')
+    source_path = source_path.resolve()
+    target_path = target_path.resolve()
+    directory = Path(script_dir) if script_dir is not None else updates_dir()
+    script_path = directory / f'apply_update_{(pid if pid is not None else os.getpid())}.cmd'
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        script_path.write_text(build_update_script(), encoding='ascii')
+    except OSError as exc:
+        raise UpdateInstallError('无法创建更新脚本，请检查临时目录权限。') from exc
+    env = os.environ.copy()
+    env.update({'WPT_UPDATE_PID': str(pid if pid is not None else os.getpid()), 'WPT_UPDATE_TARGET': str(target_path), 'WPT_UPDATE_SOURCE': str(source_path)})
+    creationflags = getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+    command = [os.environ.get('COMSPEC') or 'cmd.exe', '/d', '/c', str(script_path)]
+    try:
+        (popen or subprocess.Popen)(command, env=env, cwd=str(directory), creationflags=creationflags, close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:
+        _remove_quietly(script_path)
+        raise UpdateInstallError(f'无法启动更新程序：{exc}') from exc
+    return script_path
 
 # ===== 整理器模块：cli.py =====
 import argparse

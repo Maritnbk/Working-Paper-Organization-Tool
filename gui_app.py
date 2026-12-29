@@ -50,9 +50,17 @@ from organizer.cli import main as cli_main
 from organizer.scanner import default_output_root
 from organizer.updater import (
     RELEASES_PAGE_URL,
+    ReleaseAsset,
+    UpdateDownloadCancelled,
+    UpdateDownloadError,
     UpdateCheckResult,
+    UpdateInstallError,
+    can_write_install_dir,
     check_for_update,
+    download_update,
+    is_self_update_supported,
     is_version_skipped,
+    launch_update_installer,
     load_state,
     mark_checked,
     save_state,
@@ -64,6 +72,15 @@ APP_TITLE = "底稿资料整理"
 
 FONT = "Microsoft YaHei UI"
 MONO_FONT = "Consolas"
+
+
+def _format_bytes(size: int) -> str:
+    value = float(max(0, size))
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GB"
 
 SIDEBAR_BG = "#0b2a49"
 SIDEBAR_ACTIVE = "#173f66"
@@ -1060,6 +1077,14 @@ class OrganizerApp:
         self._dialog: tk.Toplevel | None = None
         self._checking_update = False
         self._update_queue: queue.Queue = queue.Queue()
+        self._downloading_update = False
+        self._download_queue: queue.Queue = queue.Queue()
+        self._download_cancel_event: threading.Event | None = None
+        self._download_dialog: tk.Toplevel | None = None
+        self._download_progress: _RoundedProgress | None = None
+        self._download_status_var: tk.StringVar | None = None
+        self._download_result: UpdateCheckResult | None = None
+        self._download_dest_path: Path | None = None
 
         root.title(f"{APP_TITLE} v{APP_VERSION}")
         root.configure(bg=MAIN_BG)
@@ -1795,6 +1820,10 @@ class OrganizerApp:
             close()
             self._open_update_url(url)
 
+        def start_install() -> None:
+            close()
+            self.root.after(0, lambda: self._start_update_download(result))
+
         def skip_version() -> None:
             save_state(
                 mark_checked(
@@ -1804,15 +1833,48 @@ class OrganizerApp:
             )
             close()
 
+        can_install = (
+            is_self_update_supported()
+            and bool(result.asset_name)
+            and result.download_url.lower().endswith(".exe")
+        )
+        if can_install:
+            tk.Label(
+                inner,
+                text="下载后会校验文件大小与 SHA256（若发布提供），安装前会再次确认。",
+                bg=CARD_BG,
+                fg=TEXT_MUTED,
+                font=(FONT, 8),
+                justify="left",
+                anchor="w",
+                wraplength=520,
+            ).pack(fill="x", anchor="w", pady=(10, 0))
+
         button_row = tk.Frame(inner, bg=CARD_BG)
         button_row.pack(fill="x", pady=(16, 0))
-        _RoundedButton(
-            button_row,
-            text="前往下载",
-            style="primary",
-            parent_bg=CARD_BG,
-            command=open_download,
-        ).pack(side="right")
+        if can_install:
+            _RoundedButton(
+                button_row,
+                text="下载并安装",
+                style="primary",
+                parent_bg=CARD_BG,
+                command=start_install,
+            ).pack(side="right")
+            _RoundedButton(
+                button_row,
+                text="前往下载",
+                style="secondary",
+                parent_bg=CARD_BG,
+                command=open_download,
+            ).pack(side="right", padx=(0, 8))
+        else:
+            _RoundedButton(
+                button_row,
+                text="前往下载",
+                style="primary",
+                parent_bg=CARD_BG,
+                command=open_download,
+            ).pack(side="right")
         _RoundedButton(
             button_row,
             text="稍后再说",
@@ -1850,6 +1912,348 @@ class OrganizerApp:
             pass
         dialog.focus_set()
         self.root.wait_window(dialog)
+
+    # ---------- 应用内下载与安装 ----------
+    def _start_update_download(self, result: UpdateCheckResult) -> None:
+        if self._downloading_update:
+            messagebox.showinfo(APP_TITLE, "正在下载更新，请稍候。")
+            return
+        if not is_self_update_supported():
+            self._open_update_url(
+                result.download_url or result.release_url or RELEASES_PAGE_URL
+            )
+            return
+        if not result.asset_name or not result.download_url.lower().endswith(".exe"):
+            self._open_update_url(result.release_url or RELEASES_PAGE_URL)
+            return
+
+        dest_path: Path | None = None
+        if not can_write_install_dir():
+            choice = messagebox.askyesnocancel(
+                APP_TITLE,
+                "当前程序所在目录不可写（可能在 Program Files 下）。\n\n"
+                "选择“是”：另存更新文件到其他位置；\n"
+                "选择“否”：打开当前程序所在目录；\n"
+                "选择“取消”：放弃更新。",
+            )
+            if choice is None:
+                return
+            if choice:
+                default_name = (
+                    result.asset_name
+                    or f"Working-Paper-Organization-Tool-v{result.latest_version}.exe"
+                )
+                save_path = filedialog.asksaveasfilename(
+                    title="另存更新文件",
+                    defaultextension=".exe",
+                    initialfile=default_name,
+                    filetypes=[
+                        ("Windows 可执行文件", "*.exe"),
+                        ("所有文件", "*.*"),
+                    ],
+                )
+                if not save_path:
+                    return
+                dest_path = Path(save_path)
+            else:
+                self._open_install_directory()
+                return
+
+        self._downloading_update = True
+        self._download_cancel_event = threading.Event()
+        self._download_result = result
+        self._download_dest_path = dest_path
+        self._show_download_dialog(result, dest_path)
+        cancel_event = self._download_cancel_event
+        threading.Thread(
+            target=self._run_update_download,
+            args=(result, dest_path, cancel_event),
+            daemon=True,
+        ).start()
+        self.root.after(100, self._poll_download)
+
+    def _run_update_download(
+        self,
+        result: UpdateCheckResult,
+        dest_path: Path | None,
+        cancel_event: threading.Event,
+    ) -> None:
+        asset = ReleaseAsset(
+            name=result.asset_name,
+            download_url=result.download_url,
+            size=result.asset_size,
+            sha256=result.asset_sha256,
+        )
+
+        def on_progress(downloaded: int, total: int) -> None:
+            self._download_queue.put(("progress", downloaded, total))
+
+        try:
+            download_result = download_update(
+                asset,
+                dest_path=dest_path,
+                checksums_url=result.checksums_url,
+                progress_callback=on_progress,
+                cancel_event=cancel_event,
+                user_agent=f"WorkingPaperTool/{APP_VERSION}",
+            )
+        except UpdateDownloadCancelled:
+            self._download_queue.put(("cancelled",))
+        except UpdateDownloadError as exc:
+            self._download_queue.put(("error", str(exc)))
+        except BaseException:
+            self._download_queue.put(("error", "下载更新时发生未知错误。"))
+        else:
+            self._download_queue.put(("done", download_result))
+
+    def _show_download_dialog(
+        self,
+        result: UpdateCheckResult,
+        dest_path: Path | None,
+    ) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.withdraw()
+        dialog.title("下载更新")
+        dialog.configure(bg=MAIN_BG)
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        if self._icon_image is not None:
+            try:
+                dialog.iconphoto(False, self._icon_image)
+            except Exception:
+                pass
+
+        card = _RoundedCard(
+            dialog,
+            bg=CARD_BG,
+            border=CARD_BORDER,
+            parent_bg=MAIN_BG,
+            radius=14,
+            padding=(20, 18),
+            width=520,
+        )
+        card.pack(fill="both", expand=True, padx=18, pady=18)
+        inner = card.inner
+        tk.Label(
+            inner,
+            text="正在下载更新",
+            bg=CARD_BG,
+            fg=TEXT_DARK,
+            font=(FONT, 14, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            inner,
+            text=f"v{result.current_version}  →  v{result.latest_version}",
+            bg=CARD_BG,
+            fg=ACCENT,
+            font=(FONT, 9, "bold"),
+        ).pack(anchor="w", pady=(6, 0))
+        self._download_status_var = tk.StringVar(value="正在准备下载…")
+        tk.Label(
+            inner,
+            textvariable=self._download_status_var,
+            bg=CARD_BG,
+            fg="#52657c",
+            font=(FONT, 9),
+            anchor="w",
+        ).pack(fill="x", anchor="w", pady=(10, 0))
+        progress = _RoundedProgress(
+            inner,
+            length=470,
+            height=10,
+            parent_bg=CARD_BG,
+        )
+        progress.pack(fill="x", pady=(8, 0))
+        self._download_progress = progress
+        note = (
+            "下载完成后会保存到你选择的位置。"
+            if dest_path is not None
+            else "下载完成后会再次确认是否立即安装并重启。"
+        )
+        tk.Label(
+            inner,
+            text=note,
+            bg=CARD_BG,
+            fg=TEXT_MUTED,
+            font=(FONT, 8),
+            anchor="w",
+        ).pack(fill="x", anchor="w", pady=(8, 0))
+
+        button_row = tk.Frame(inner, bg=CARD_BG)
+        button_row.pack(fill="x", pady=(14, 0))
+        _RoundedButton(
+            button_row,
+            text="取消下载",
+            style="secondary",
+            parent_bg=CARD_BG,
+            command=self._cancel_update_download,
+        ).pack(side="right")
+
+        self._download_dialog = dialog
+        dialog.protocol("WM_DELETE_WINDOW", self._cancel_update_download)
+        dialog.bind("<Escape>", lambda _e: self._cancel_update_download())
+        dialog.update_idletasks()
+        width = dialog.winfo_reqwidth()
+        height = dialog.winfo_reqheight()
+        root_x = self.root.winfo_rootx()
+        root_y = self.root.winfo_rooty()
+        root_w = self.root.winfo_width()
+        root_h = self.root.winfo_height()
+        x = root_x + max(0, (root_w - width) // 2)
+        y = root_y + max(0, (root_h - height) // 2)
+        dialog.geometry(f"+{x}+{y}")
+        dialog.deiconify()
+        dialog.lift()
+        try:
+            dialog.grab_set()
+        except tk.TclError:
+            pass
+        dialog.focus_set()
+
+    def _poll_download(self) -> None:
+        final_message: tuple[object, ...] | None = None
+        while True:
+            try:
+                message = self._download_queue.get_nowait()
+            except queue.Empty:
+                break
+            if message[0] == "progress":
+                self._update_download_progress(message[1], message[2])
+                continue
+            final_message = message
+            break
+
+        if final_message is None:
+            self.root.after(100, self._poll_download)
+            return
+
+        kind = final_message[0]
+        self._downloading_update = False
+        self._download_cancel_event = None
+        self._close_download_dialog()
+        result = self._download_result
+        dest_path = self._download_dest_path
+        self._download_result = None
+        self._download_dest_path = None
+
+        if kind == "cancelled":
+            self.status_var.set("已取消更新下载")
+            return
+        if kind == "error":
+            self.status_var.set("更新下载失败")
+            messagebox.showerror(
+                APP_TITLE,
+                f"{final_message[1]}\n\n你也可以打开 GitHub Releases 页面手动下载。",
+            )
+            if messagebox.askyesno(
+                APP_TITLE,
+                "是否打开 GitHub Releases 页面手动下载？",
+            ):
+                self._open_update_url(RELEASES_PAGE_URL)
+            return
+
+        download_result = final_message[1]
+        self.status_var.set("更新下载完成")
+        if result is None:
+            return
+        if dest_path is not None:
+            messagebox.showinfo(
+                APP_TITLE,
+                f"更新文件已保存到：\n{download_result.path}",
+            )
+            if messagebox.askyesno(APP_TITLE, "是否打开文件所在目录？"):
+                self._open_directory(download_result.path.parent)
+            return
+        if self._running and not messagebox.askyesno(
+            APP_TITLE,
+            "任务仍在运行，安装更新将退出当前程序，确定继续吗？",
+        ):
+            messagebox.showinfo(
+                APP_TITLE,
+                f"更新文件已保存在：\n{download_result.path}",
+            )
+            return
+        verified = (
+            "大小与 SHA256" if download_result.checksum_verified else "大小"
+        )
+        if not messagebox.askyesno(
+            APP_TITLE,
+            f"更新文件已下载并完成{verified}校验。\n\n"
+            f"是否立即安装 v{result.latest_version}？\n"
+            "安装将关闭当前程序并重新启动。",
+        ):
+            messagebox.showinfo(
+                APP_TITLE,
+                f"更新文件已保存在：\n{download_result.path}\n\n可稍后手动运行该文件。",
+            )
+            return
+        try:
+            launch_update_installer(download_result.path)
+        except UpdateInstallError as exc:
+            messagebox.showerror(
+                APP_TITLE,
+                f"{exc}\n\n更新文件已保存在：\n{download_result.path}",
+            )
+            return
+        self.status_var.set("正在安装更新…")
+        self.root.destroy()
+
+    def _update_download_progress(self, downloaded: int, total: int) -> None:
+        if self._download_status_var is None:
+            return
+        if total > 0:
+            percent = max(0.0, min(100.0, downloaded * 100.0 / total))
+            if self._download_progress is not None:
+                self._download_progress.configure(mode="determinate", value=percent)
+            self._download_status_var.set(
+                f"正在下载… {_format_bytes(downloaded)} / "
+                f"{_format_bytes(total)}（{percent:.0f}%）"
+            )
+        else:
+            if self._download_progress is not None:
+                self._download_progress.configure(mode="indeterminate")
+                self._download_progress.start(10)
+            self._download_status_var.set(
+                f"正在下载… {_format_bytes(downloaded)}"
+            )
+
+    def _cancel_update_download(self) -> None:
+        if self._download_cancel_event is not None:
+            self._download_cancel_event.set()
+        if self._download_status_var is not None:
+            self._download_status_var.set("正在取消下载…")
+
+    def _close_download_dialog(self) -> None:
+        if self._download_progress is not None:
+            try:
+                self._download_progress.stop()
+            except Exception:
+                pass
+        self._download_progress = None
+        self._download_status_var = None
+        dialog = self._download_dialog
+        self._download_dialog = None
+        if dialog is not None:
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            try:
+                if dialog.winfo_exists():
+                    dialog.destroy()
+            except Exception:
+                pass
+
+    def _open_install_directory(self) -> None:
+        try:
+            target = (
+                Path(sys.executable)
+                if getattr(sys, "frozen", False)
+                else Path(__file__)
+            )
+            self._open_directory(target.resolve().parent)
+        except Exception as exc:
+            messagebox.showerror(APP_TITLE, f"无法打开程序目录：\n{exc}")
 
     def _show_dialog(self, title: str, heading: str, body: str) -> None:
         """显示圆角说明弹窗，不切换主工作台界面。"""
@@ -2106,15 +2510,18 @@ class OrganizerApp:
         if self._last_output is None or not self._last_output.exists():
             messagebox.showwarning(APP_TITLE, "输出目录尚未生成。")
             return
+        self._open_directory(self._last_output)
+
+    def _open_directory(self, path: Path) -> None:
         try:
             if sys.platform == "win32":
-                os.startfile(str(self._last_output))  # type: ignore[attr-defined]
+                os.startfile(str(path))  # type: ignore[attr-defined]
             elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(self._last_output)])
+                subprocess.Popen(["open", str(path)])
             else:
-                subprocess.Popen(["xdg-open", str(self._last_output)])
+                subprocess.Popen(["xdg-open", str(path)])
         except Exception as exc:
-            messagebox.showerror(APP_TITLE, f"无法打开输出目录：\n{exc}")
+            messagebox.showerror(APP_TITLE, f"无法打开目录：\n{exc}")
 
     def _on_close(self) -> None:
         if self._running and not messagebox.askyesno(

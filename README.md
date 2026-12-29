@@ -33,7 +33,7 @@
 
 侧栏的“转换规则”和“关于工具”会打开独立弹窗，不会切换当前工作台。
 
-侧栏的“检查更新”会查询 GitHub 上的最新正式版本：有新版本时显示版本号和更新说明，可前往下载；自动检查发现新版本时还可以选择跳过该版本。没有新版本或检查失败时会给出提示。启动后约 2 秒会静默检查一次，失败不打扰，24 小时内不重复检查。检查状态保存在 `%APPDATA%\WorkingPaperTool\update_state.json`，不会上传任何本地信息。
+侧栏的“检查更新”会查询 GitHub 上的最新正式版本：有新版本时显示版本号和更新说明。Windows 打包版可直接“下载并安装”：更新包下载到 `%TEMP%\WorkingPaperTool\updates\`，显示进度并支持取消；下载后校验文件大小，若发布页提供 `SHA256SUMS.txt` 或资产 digest 则同时校验 SHA256；校验通过后由临时脚本等待当前程序退出、重试替换 exe 并重新启动。安装前会再次确认，不会静默自动安装。若程序目录不可写（例如安装在 `Program Files` 下），可选择另存更新文件到其他位置，程序不会强行提权。源码运行或非 Windows 环境只提供“前往下载”打开浏览器；自动检查发现新版本时还可以选择跳过该版本。没有新版本或检查失败时会给出提示。启动后约 2 秒会静默检查一次，失败不打扰，24 小时内不重复检查。检查状态保存在 `%APPDATA%\WorkingPaperTool\update_state.json`，不会上传任何本地信息。
 
 图形界面源码位于 [gui_app.py](gui_app.py)。无界面自检命令：
 
@@ -204,6 +204,7 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed ^
 - 先更新 `src/organizer/version.py` 中的 `APP_VERSION`；
 - 创建形如 `vX.Y.Z` 的 Git tag 和 Release（不要勾选 prerelease 或 draft）；
 - 将附件命名为 `Working-Paper-Organization-Tool-vX.Y.Z.exe`；
+- 可选：附加 `SHA256SUMS.txt`（每行 `<sha256>  <附件文件名>`），客户端会优先用它校验下载文件；也可在资产中提供 `sha256:<hex>` 的 digest；
 - 在 Release 正文中填写更新说明，客户端会直接展示。
 
 ## 测试
@@ -212,7 +213,7 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed ^
 PYTHONPATH=src python3 -m unittest discover -s tests -t . -p 'test_*.py'
 ```
 
-当前测试覆盖 Excel 排版规则、整理器扫描与命名、CLI、图片/PDF 转换和构建链。Excel 端到端测试依赖本地 `测试文件/` 样例目录（样例不随仓库分发）；缺少样例时相关用例会自动跳过，其余单元测试仍会执行。
+当前测试覆盖 Excel 排版规则、整理器扫描与命名、CLI、图片/PDF 转换、更新检查/下载/校验/自替换脚本和构建链。Excel 端到端测试依赖本地 `测试文件/` 样例目录（样例不随仓库分发）；缺少样例时相关用例会自动跳过，其余单元测试仍会执行。
 
 ## 参考与说明
 

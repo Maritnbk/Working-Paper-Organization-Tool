@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import tempfile
+import threading
 import unittest
 import urllib.error
 from pathlib import Path
@@ -12,21 +14,38 @@ from unittest.mock import patch
 
 from organizer import updater
 from organizer.updater import (
+    DOWNLOAD_CHUNK_SIZE,
     MAX_RESPONSE_BYTES,
+    MAX_CHECKSUM_BYTES,
+    ReleaseAsset,
+    UpdateDownloadCancelled,
+    UpdateDownloadError,
+    UpdateInstallError,
     UpdateCheckError,
+    build_update_script,
     build_result,
+    can_write_install_dir,
     check_for_update,
+    download_update,
+    fetch_checksum_file,
     fetch_latest_release,
     is_newer,
+    is_self_update_supported,
     is_version_skipped,
+    launch_update_installer,
     load_state,
     mark_checked,
+    parse_checksums,
     parse_version,
     save_state,
+    select_release_asset,
     select_download_url,
+    select_checksums_url,
     should_auto_check,
 )
 from organizer.version import APP_VERSION
+
+_PATH_IMPL = type(Path("."))
 
 
 class _FakeResponse:
@@ -56,6 +75,37 @@ class _FakeOpener:
         if self.exc is not None:
             raise self.exc
         return _FakeResponse(self.body or b"{}")
+
+
+class _StreamResponse:
+    headers: dict[str, str] = {}
+
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+        self._pos = 0
+
+    def __enter__(self) -> "_StreamResponse":
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+    def read(self, size: int = -1) -> bytes:
+        if size < 0:
+            size = len(self._body) - self._pos
+        chunk = self._body[self._pos : self._pos + size]
+        self._pos += len(chunk)
+        return chunk
+
+
+class _UrlOpener:
+    def __init__(self, responses: dict[str, bytes]) -> None:
+        self.responses = responses
+        self.calls: list[str] = []
+
+    def __call__(self, request: object, timeout: float | None = None) -> _StreamResponse:
+        self.calls.append(request.full_url)  # type: ignore[attr-defined]
+        return _StreamResponse(self.responses[request.full_url])  # type: ignore[attr-defined]
 
 
 def _release_payload(**overrides: object) -> dict:
@@ -241,6 +291,258 @@ class FetchTests(unittest.TestCase):
         opener = _FakeOpener(b"x" * (MAX_RESPONSE_BYTES + 1))
         with self.assertRaises(UpdateCheckError):
             fetch_latest_release(opener=opener)
+
+
+class DownloadTests(unittest.TestCase):
+    def test_select_release_asset_and_checksums(self):
+        digest = "a" * 64
+        release = _release_payload(
+            assets=[
+                {
+                    "name": "Working-Paper-Organization-Tool-v1.1.0.exe",
+                    "browser_download_url": "https://example.com/app.exe",
+                    "size": 42,
+                    "digest": f"sha256:{digest}",
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://example.com/SHA256SUMS.txt",
+                },
+            ]
+        )
+        asset = select_release_asset(release, "1.1.0")
+        self.assertIsNotNone(asset)
+        self.assertEqual(asset.name, "Working-Paper-Organization-Tool-v1.1.0.exe")
+        self.assertEqual(asset.size, 42)
+        self.assertEqual(asset.sha256, digest)
+        self.assertEqual(
+            select_checksums_url(release), "https://example.com/SHA256SUMS.txt"
+        )
+        result = build_result("1.0.0", release)
+        self.assertEqual(result.asset_name, asset.name)
+        self.assertEqual(result.asset_size, 42)
+        self.assertEqual(result.asset_sha256, digest)
+        self.assertEqual(
+            result.checksums_url, "https://example.com/SHA256SUMS.txt"
+        )
+
+    def test_parse_checksums(self):
+        digest = "b" * 64
+        other = "c" * 64
+        parsed = parse_checksums(
+            "\n".join(
+                [
+                    f"{digest}  Working-Paper-Organization-Tool-v1.1.0.exe",
+                    f"{other} *dir/other.EXE",
+                    "bad-line",
+                    "z" * 64 + "  ignored.exe",
+                ]
+            )
+        )
+        self.assertEqual(
+            parsed["working-paper-organization-tool-v1.1.0.exe"], digest
+        )
+        self.assertEqual(parsed["other.exe"], other)
+        self.assertNotIn("ignored.exe", parsed)
+
+    def test_download_update_success(self):
+        body = b"exe-content" * 100
+        digest = hashlib.sha256(body).hexdigest()
+        asset = ReleaseAsset(
+            name="app.exe",
+            download_url="https://example.com/app.exe",
+            size=len(body),
+            sha256=digest,
+        )
+        progress: list[tuple[int, int]] = []
+        with tempfile.TemporaryDirectory() as td:
+            opener = _UrlOpener({"https://example.com/app.exe": body})
+            result = download_update(
+                asset,
+                dest_dir=Path(td),
+                opener=opener,
+                progress_callback=lambda d, t: progress.append((d, t)),
+            )
+            self.assertEqual(result.path, Path(td) / "app.exe")
+            self.assertTrue(result.path.is_file())
+            self.assertEqual(result.path.read_bytes(), body)
+            self.assertEqual(result.size, len(body))
+            self.assertEqual(result.sha256, digest)
+            self.assertTrue(result.checksum_verified)
+            self.assertFalse(result.path.with_name("app.exe.part").exists())
+            self.assertEqual(progress[0], (0, len(body)))
+            self.assertEqual(progress[-1], (len(body), len(body)))
+
+    def test_download_update_uses_checksum_file(self):
+        body = b"x" * 10
+        digest = hashlib.sha256(body).hexdigest()
+        asset = ReleaseAsset(
+            name="app.exe",
+            download_url="https://example.com/app.exe",
+            size=len(body),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            opener = _UrlOpener(
+                {
+                    "https://example.com/SHA256SUMS.txt": (
+                        f"{digest}  app.exe\n"
+                    ).encode("utf-8"),
+                    "https://example.com/app.exe": body,
+                }
+            )
+            result = download_update(
+                asset,
+                dest_dir=Path(td),
+                checksums_url="https://example.com/SHA256SUMS.txt",
+                opener=opener,
+            )
+            self.assertTrue(result.checksum_verified)
+            self.assertEqual(result.sha256, digest)
+
+    def test_download_update_rejects_bad_checksum_and_cleans_part(self):
+        body = b"x" * 10
+        asset = ReleaseAsset(
+            name="app.exe",
+            download_url="https://example.com/app.exe",
+            size=len(body),
+            sha256="0" * 64,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            opener = _UrlOpener({"https://example.com/app.exe": body})
+            with self.assertRaises(UpdateDownloadError):
+                download_update(asset, dest_dir=Path(td), opener=opener)
+            self.assertFalse((Path(td) / "app.exe").exists())
+            self.assertFalse((Path(td) / "app.exe.part").exists())
+
+    def test_download_update_rejects_size_mismatch(self):
+        body = b"x" * 10
+        asset = ReleaseAsset(
+            name="app.exe",
+            download_url="https://example.com/app.exe",
+            size=11,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            opener = _UrlOpener({"https://example.com/app.exe": body})
+            with self.assertRaises(UpdateDownloadError):
+                download_update(asset, dest_dir=Path(td), opener=opener)
+            self.assertFalse((Path(td) / "app.exe").exists())
+
+    def test_download_update_cancel(self):
+        body = b"x" * (DOWNLOAD_CHUNK_SIZE * 3)
+        asset = ReleaseAsset(
+            name="app.exe",
+            download_url="https://example.com/app.exe",
+            size=len(body),
+        )
+        event = threading.Event()
+
+        def progress(downloaded: int, total: int) -> None:
+            if downloaded:
+                event.set()
+
+        with tempfile.TemporaryDirectory() as td:
+            opener = _UrlOpener({"https://example.com/app.exe": body})
+            with self.assertRaises(UpdateDownloadCancelled):
+                download_update(
+                    asset,
+                    dest_dir=Path(td),
+                    opener=opener,
+                    progress_callback=progress,
+                    cancel_event=event,
+                )
+            self.assertFalse((Path(td) / "app.exe").exists())
+            self.assertFalse((Path(td) / "app.exe.part").exists())
+
+    def test_download_update_rejects_non_exe(self):
+        asset = ReleaseAsset(
+            name="app.zip",
+            download_url="https://example.com/app.zip",
+            size=10,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(UpdateDownloadError):
+                download_update(asset, dest_dir=Path(td))
+
+    def test_fetch_checksum_file_rejects_oversized(self):
+        opener = _FakeOpener(b"x" * (MAX_CHECKSUM_BYTES + 1))
+        with self.assertRaises(UpdateDownloadError):
+            fetch_checksum_file(
+                "https://example.com/SHA256SUMS.txt", opener=opener
+            )
+
+
+class InstallTests(unittest.TestCase):
+    def test_build_update_script_is_ascii_and_quoted(self):
+        script = build_update_script()
+        script.encode("ascii")
+        self.assertIn('copy /Y "%WPT_SOURCE%" "%WPT_TARGET%"', script)
+        self.assertIn('tasklist /FI "PID eq %WPT_PID%"', script)
+        self.assertIn('findstr /C:"%WPT_PID%" "%WPT_LIST%"', script)
+        self.assertIn('start "" "%WPT_TARGET%"', script)
+        self.assertIn('del "%~f0"', script)
+
+    def test_launch_update_installer(self):
+        calls: list[tuple[object, dict]] = []
+
+        def fake_popen(command, **kwargs):
+            calls.append((command, kwargs))
+            return object()
+
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td) / "new.exe"
+            target = Path(td) / "current.exe"
+            source.write_bytes(b"new")
+            target.write_bytes(b"old")
+            with patch.object(updater, "Path", _PATH_IMPL), patch.object(
+                updater.os, "name", "nt"
+            ):
+                script = launch_update_installer(
+                    source,
+                    target=target,
+                    pid=123,
+                    script_dir=Path(td),
+                    popen=fake_popen,
+                )
+            self.assertEqual(script, Path(td) / "apply_update_123.cmd")
+            self.assertTrue(script.is_file())
+            script.read_text(encoding="ascii")
+            self.assertEqual(len(calls), 1)
+            command, kwargs = calls[0]
+            self.assertEqual(command[-1], str(script))
+            self.assertEqual(kwargs["env"]["WPT_UPDATE_PID"], "123")
+            self.assertEqual(kwargs["env"]["WPT_UPDATE_TARGET"], str(target))
+            self.assertEqual(kwargs["env"]["WPT_UPDATE_SOURCE"], str(source))
+            self.assertEqual(kwargs["cwd"], str(Path(td)))
+            self.assertEqual(kwargs["stdin"], updater.subprocess.DEVNULL)
+
+    def test_launch_update_installer_requires_windows(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td) / "new.exe"
+            source.write_bytes(b"new")
+            with patch.object(updater.os, "name", "posix"):
+                with self.assertRaises(UpdateInstallError):
+                    launch_update_installer(
+                        source,
+                        target=source,
+                        script_dir=Path(td),
+                        popen=lambda *a, **k: None,
+                    )
+
+    def test_can_write_install_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "app.exe"
+            target.write_bytes(b"x")
+            self.assertTrue(can_write_install_dir(target))
+            self.assertFalse(
+                can_write_install_dir(Path(td) / "missing" / "app.exe")
+            )
+
+    def test_is_self_update_supported(self):
+        with patch.object(updater.os, "name", "posix"):
+            self.assertFalse(is_self_update_supported())
+        with patch.object(updater.os, "name", "nt"):
+            with patch.object(updater.sys, "frozen", True, create=True):
+                self.assertTrue(is_self_update_supported())
 
 
 class StateTests(unittest.TestCase):
