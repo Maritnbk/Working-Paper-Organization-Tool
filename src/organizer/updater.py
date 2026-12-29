@@ -37,6 +37,18 @@ STATE_FILE_NAME = "update_state.json"
 UPDATE_DIR_NAME = "WorkingPaperTool"
 UPDATE_SUBDIR = "updates"
 
+# PyInstaller onefile 会把这些变量传给子进程；若更新脚本继承它们，
+# 新 exe 会误用旧进程的 _MEI 临时目录，旧进程退出清理后导致
+# “Failed to load Python DLL”。启动更新脚本前必须清除。
+_PYINSTALLER_ENV_VARS = (
+    "_MEIPASS",
+    "_MEIPASS2",
+    "_PYI_APPLICATION_HOME_DIR",
+    "_PYI_ARCHIVE_FILE",
+    "_PYI_PARENT_PROCESS_LEVEL",
+    "_PYI_SPLASH_IPC",
+)
+
 _VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -697,6 +709,8 @@ def launch_update_installer(
         raise UpdateInstallError("无法创建更新脚本，请检查临时目录权限。") from exc
 
     env = os.environ.copy()
+    for name in _PYINSTALLER_ENV_VARS:
+        env.pop(name, None)
     env.update(
         {
             "WPT_UPDATE_PID": str(pid if pid is not None else os.getpid()),

@@ -6698,6 +6698,7 @@ STATE_DIR_NAME = 'WorkingPaperTool'
 STATE_FILE_NAME = 'update_state.json'
 UPDATE_DIR_NAME = 'WorkingPaperTool'
 UPDATE_SUBDIR = 'updates'
+_PYINSTALLER_ENV_VARS = ('_MEIPASS', '_MEIPASS2', '_PYI_APPLICATION_HOME_DIR', '_PYI_ARCHIVE_FILE', '_PYI_PARENT_PROCESS_LEVEL', '_PYI_SPLASH_IPC')
 _VERSION_RE = re.compile('^v?(\\d+)\\.(\\d+)\\.(\\d+)(?:[-+].*)?$')
 _SHA256_RE = re.compile('^[0-9a-f]{64}$')
 
@@ -7167,6 +7168,8 @@ def launch_update_installer(source: Path, *, target: Path | None=None, pid: int 
     except OSError as exc:
         raise UpdateInstallError('无法创建更新脚本，请检查临时目录权限。') from exc
     env = os.environ.copy()
+    for name in _PYINSTALLER_ENV_VARS:
+        env.pop(name, None)
     env.update({'WPT_UPDATE_PID': str(pid if pid is not None else os.getpid()), 'WPT_UPDATE_TARGET': str(target_path), 'WPT_UPDATE_SOURCE': str(source_path)})
     creationflags = getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
     command = [os.environ.get('COMSPEC') or 'cmd.exe', '/d', '/c', str(script_path)]

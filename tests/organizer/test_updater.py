@@ -493,7 +493,17 @@ class InstallTests(unittest.TestCase):
             target = Path(td) / "current.exe"
             source.write_bytes(b"new")
             target.write_bytes(b"old")
-            with patch.object(updater, "Path", _PATH_IMPL), patch.object(
+            with patch.dict(
+                os.environ,
+                {
+                    "_MEIPASS": "C:/temp/_MEIold",
+                    "_MEIPASS2": "C:/temp/_MEIold",
+                    "_PYI_APPLICATION_HOME_DIR": "C:/temp/_MEIold",
+                    "_PYI_ARCHIVE_FILE": "C:/temp/app.exe",
+                    "_PYI_PARENT_PROCESS_LEVEL": "1",
+                    "_PYI_SPLASH_IPC": "123",
+                },
+            ), patch.object(updater, "Path", _PATH_IMPL), patch.object(
                 updater.os, "name", "nt"
             ):
                 script = launch_update_installer(
@@ -513,6 +523,8 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(kwargs["env"]["WPT_UPDATE_TARGET"], str(target))
             self.assertEqual(kwargs["env"]["WPT_UPDATE_SOURCE"], str(source))
             self.assertEqual(kwargs["cwd"], str(Path(td)))
+            for name in updater._PYINSTALLER_ENV_VARS:
+                self.assertNotIn(name, kwargs["env"])
             self.assertEqual(kwargs["stdin"], updater.subprocess.DEVNULL)
 
     def test_launch_update_installer_requires_windows(self):
