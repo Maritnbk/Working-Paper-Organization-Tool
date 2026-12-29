@@ -14,6 +14,7 @@
 - **默认输出位置**：未指定输出目录时，自动生成 `{输入目录}-已排版/`，不修改原文件。
 - **横向内容处理**：横向图片和 PDF 页面默认顺时针旋转 90° 后放入 A4 竖向页面，可用 `--no-rotate` 关闭。
 - **图形界面**：提供 Windows 单文件版，包含圆角卡片界面、实时日志、进度条和独立说明弹窗。
+- **检查更新**：Windows 图形界面可从 GitHub Releases 检查新版本，启动后自动静默检查（24 小时一次），也可在侧栏手动检查。
 - **安全处理**：不覆盖原文件；重名时自动追加 `_2`、`_3`；跳过隐藏文件、`~$` 临时文件和已有的 `-已排版` 输出文件。
 
 ## 下载与使用
@@ -31,6 +32,8 @@
 5. 完成后可点击“打开输出目录”。
 
 侧栏的“转换规则”和“关于工具”会打开独立弹窗，不会切换当前工作台。
+
+侧栏的“检查更新”会查询 GitHub 上的最新正式版本：有新版本时显示版本号和更新说明，可前往下载；自动检查发现新版本时还可以选择跳过该版本。没有新版本或检查失败时会给出提示。启动后约 2 秒会静默检查一次，失败不打扰，24 小时内不重复检查。检查状态保存在 `%APPDATA%\WorkingPaperTool\update_state.json`，不会上传任何本地信息。
 
 图形界面源码位于 [gui_app.py](gui_app.py)。无界面自检命令：
 
@@ -164,6 +167,8 @@ PYTHONPATH=src python3 -m organizer <目标文件或文件夹> [选项]
 
 `dist/`、`build/`、`.pylibs/` 和 `*.spec` 为本地构建或依赖产物，已通过 `.gitignore` 排除。
 
+应用版本号统一维护在 [src/organizer/version.py](src/organizer/version.py) 的 `APP_VERSION`，图形界面、命令行 `--version` 和发布流程都从这里读取；升级版本时只需修改这一处。
+
 ### 构建单文件版
 
 ```bash
@@ -193,6 +198,13 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed ^
 ```
 
 构建产物位于 `dist/底稿资料整理.exe`。Git 仓库不提交该文件，发布时作为 Release 附件上传。
+
+发布新版本时请保持以下约定，检查更新功能依赖它们：
+
+- 先更新 `src/organizer/version.py` 中的 `APP_VERSION`；
+- 创建形如 `vX.Y.Z` 的 Git tag 和 Release（不要勾选 prerelease 或 draft）；
+- 将附件命名为 `Working-Paper-Organization-Tool-vX.Y.Z.exe`；
+- 在 Release 正文中填写更新说明，客户端会直接展示。
 
 ## 测试
 

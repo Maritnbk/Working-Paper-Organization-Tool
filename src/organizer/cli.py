@@ -10,6 +10,7 @@ from .config import MM
 from .converters.pdf import PdfConfig
 from .pipeline import process_tasks
 from .scanner import plan_target
+from .version import APP_VERSION
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -24,7 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--margin", type=float, default=12.0, help="PDF 页边距，单位毫米（默认 12）")
     parser.add_argument("--dry-run", action="store_true", help="只列出处理计划，不写文件")
     parser.add_argument("-q", "--quiet", action="store_true", help="只输出错误与汇总")
-    parser.add_argument("--version", action="version", version="1.0.0")
+    parser.add_argument("--version", action="version", version=APP_VERSION)
     return parser
 
 

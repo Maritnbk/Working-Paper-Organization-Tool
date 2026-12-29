@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import traceback
+import webbrowser
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -47,9 +48,19 @@ except Exception:  # pragma: no cover - 仅在缺少 Pillow 时回退
 
 from organizer.cli import main as cli_main
 from organizer.scanner import default_output_root
+from organizer.updater import (
+    RELEASES_PAGE_URL,
+    UpdateCheckResult,
+    check_for_update,
+    is_version_skipped,
+    load_state,
+    mark_checked,
+    save_state,
+    should_auto_check,
+)
+from organizer.version import APP_VERSION
 
 APP_TITLE = "底稿资料整理"
-APP_VERSION = "1.0.0"
 
 FONT = "Microsoft YaHei UI"
 MONO_FONT = "Consolas"
@@ -1047,6 +1058,8 @@ class OrganizerApp:
         self._controls: list[tk.Widget] = []
         self._check_controls: list[_FlatCheck] = []
         self._dialog: tk.Toplevel | None = None
+        self._checking_update = False
+        self._update_queue: queue.Queue = queue.Queue()
 
         root.title(f"{APP_TITLE} v{APP_VERSION}")
         root.configure(bg=MAIN_BG)
@@ -1061,6 +1074,7 @@ class OrganizerApp:
         if len(sys.argv) > 1 and not sys.argv[1].startswith("--"):
             self.input_var.set(sys.argv[1])
             self._update_output_hint()
+        self.root.after(2000, lambda: self._start_update_check(manual=False))
 
     # ---------- 样式 ----------
     def _configure_style(self) -> None:
@@ -1134,6 +1148,12 @@ class OrganizerApp:
         nav.pack(fill="x", padx=12, pady=(34, 0))
         self._sidebar_nav_item(nav, "▦  整理工作台", True, None)
         self._sidebar_nav_item(nav, "≡  转换规则", False, self._show_rules)
+        self.update_btn = self._sidebar_nav_item(
+            nav,
+            "⟳  检查更新",
+            False,
+            lambda: self._start_update_check(manual=True),
+        )
         self._sidebar_nav_item(nav, "ⓘ  关于工具", False, self._show_about)
 
         version = tk.Label(
@@ -1594,6 +1614,242 @@ class OrganizerApp:
             "本地离线处理，原文件只读，结果另存。\n\n"
             "输出命名：原名称-已排版",
         )
+
+    # ---------- 检查更新 ----------
+    def _start_update_check(self, manual: bool) -> None:
+        if self._checking_update:
+            return
+        if not manual and not should_auto_check(load_state()):
+            return
+        self._checking_update = True
+        if manual and not self._running:
+            self.status_var.set("正在检查更新…")
+        try:
+            self.update_btn.configure(state="disabled")
+        except Exception:
+            pass
+        threading.Thread(
+            target=self._run_update_check,
+            args=(manual,),
+            daemon=True,
+        ).start()
+        self.root.after(100, self._poll_update)
+
+    def _run_update_check(self, manual: bool) -> None:
+        try:
+            result = check_for_update(APP_VERSION)
+        except BaseException:
+            result = UpdateCheckResult(
+                status="error",
+                current_version=APP_VERSION,
+                error="检查更新时发生未知错误。",
+            )
+        self._update_queue.put((manual, result))
+
+    def _poll_update(self) -> None:
+        try:
+            manual, result = self._update_queue.get_nowait()
+        except queue.Empty:
+            self.root.after(100, self._poll_update)
+            return
+        self._checking_update = False
+        try:
+            self.update_btn.configure(state="normal")
+        except Exception:
+            pass
+        if manual and not self._running:
+            self.status_var.set("就绪")
+
+        if result.status in ("update_available", "up_to_date"):
+            save_state(mark_checked(load_state()))
+
+        if result.status == "error":
+            if manual:
+                self._show_update_error(result.error or "检查更新失败。")
+            return
+        if result.status == "up_to_date":
+            if manual:
+                messagebox.showinfo(
+                    APP_TITLE,
+                    f"当前已是最新版本（v{result.current_version}）。",
+                )
+            return
+        if result.status == "update_available":
+            if not manual and is_version_skipped(
+                load_state(), result.latest_version or ""
+            ):
+                return
+            self._show_update_dialog(result, manual)
+
+    def _show_update_error(self, message: str) -> None:
+        open_page = messagebox.askyesno(
+            APP_TITLE,
+            f"{message}\n\n是否打开 GitHub Releases 页面手动查看？",
+        )
+        if open_page:
+            self._open_update_url(RELEASES_PAGE_URL)
+
+    def _open_update_url(self, url: str) -> None:
+        try:
+            webbrowser.open(url)
+        except Exception as exc:
+            messagebox.showerror(
+                APP_TITLE,
+                f"无法打开下载链接：\n{exc}\n\n链接：{url}",
+            )
+
+    def _show_update_dialog(self, result: UpdateCheckResult, manual: bool) -> None:
+        """显示“发现新版本”弹窗，支持前往下载与跳过版本。"""
+        if self._dialog is not None and self._dialog.winfo_exists():
+            if messagebox.askyesno(
+                APP_TITLE,
+                f"发现新版本 v{result.latest_version}，是否前往下载？",
+            ):
+                self._open_update_url(
+                    result.download_url or result.release_url or RELEASES_PAGE_URL
+                )
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.withdraw()
+        dialog.title("发现新版本")
+        dialog.configure(bg=MAIN_BG)
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        if self._icon_image is not None:
+            try:
+                dialog.iconphoto(False, self._icon_image)
+            except Exception:
+                pass
+
+        card = _RoundedCard(
+            dialog,
+            bg=CARD_BG,
+            border=CARD_BORDER,
+            parent_bg=MAIN_BG,
+            radius=14,
+            padding=(20, 18),
+            width=560,
+        )
+        card.pack(fill="both", expand=True, padx=18, pady=18)
+        inner = card.inner
+        tk.Label(
+            inner,
+            text="发现新版本",
+            bg=CARD_BG,
+            fg=TEXT_DARK,
+            font=(FONT, 14, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            inner,
+            text=(
+                f"当前版本：v{result.current_version}    →    "
+                f"最新版本：v{result.latest_version}"
+            ),
+            bg=CARD_BG,
+            fg=ACCENT,
+            font=(FONT, 9, "bold"),
+        ).pack(anchor="w", pady=(8, 0))
+
+        notes = result.release_notes.strip()
+        if len(notes) > 1500:
+            notes = notes[:1500].rstrip() + "\n…"
+        if not notes:
+            notes = "（该版本没有提供更新说明）"
+        if result.published_at:
+            tk.Label(
+                inner,
+                text=f"发布时间：{result.published_at[:10]}",
+                bg=CARD_BG,
+                fg=TEXT_MUTED,
+                font=(FONT, 8),
+            ).pack(anchor="w", pady=(8, 0))
+        tk.Label(
+            inner,
+            text="更新说明",
+            bg=CARD_BG,
+            fg=TEXT_DARK,
+            font=(FONT, 10, "bold"),
+        ).pack(anchor="w", pady=(10, 0))
+        tk.Label(
+            inner,
+            text=notes,
+            bg=CARD_BG,
+            fg="#52657c",
+            font=(FONT, 9),
+            justify="left",
+            anchor="w",
+            wraplength=520,
+        ).pack(fill="x", anchor="w", pady=(6, 0))
+
+        def close() -> None:
+            self._dialog = None
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            if dialog.winfo_exists():
+                dialog.destroy()
+
+        def open_download() -> None:
+            url = result.download_url or result.release_url or RELEASES_PAGE_URL
+            close()
+            self._open_update_url(url)
+
+        def skip_version() -> None:
+            save_state(
+                mark_checked(
+                    load_state(),
+                    skipped_version=result.latest_version,
+                )
+            )
+            close()
+
+        button_row = tk.Frame(inner, bg=CARD_BG)
+        button_row.pack(fill="x", pady=(16, 0))
+        _RoundedButton(
+            button_row,
+            text="前往下载",
+            style="primary",
+            parent_bg=CARD_BG,
+            command=open_download,
+        ).pack(side="right")
+        _RoundedButton(
+            button_row,
+            text="稍后再说",
+            style="secondary",
+            parent_bg=CARD_BG,
+            command=close,
+        ).pack(side="right", padx=(0, 8))
+        if not manual:
+            _RoundedButton(
+                button_row,
+                text="跳过此版本",
+                style="text",
+                parent_bg=CARD_BG,
+                command=skip_version,
+            ).pack(side="right", padx=(0, 8))
+
+        self._dialog = dialog
+        dialog.protocol("WM_DELETE_WINDOW", close)
+        dialog.bind("<Escape>", lambda _e: close())
+        dialog.update_idletasks()
+        width = dialog.winfo_reqwidth()
+        height = dialog.winfo_reqheight()
+        root_x = self.root.winfo_rootx()
+        root_y = self.root.winfo_rooty()
+        root_w = self.root.winfo_width()
+        root_h = self.root.winfo_height()
+        x = root_x + max(0, (root_w - width) // 2)
+        y = root_y + max(0, (root_h - height) // 2)
+        dialog.geometry(f"+{x}+{y}")
+        dialog.deiconify()
+        dialog.lift()
+        try:
+            dialog.grab_set()
+        except tk.TclError:
+            pass
+        dialog.focus_set()
+        self.root.wait_window(dialog)
 
     def _show_dialog(self, title: str, heading: str, body: str) -> None:
         """显示圆角说明弹窗，不切换主工作台界面。"""

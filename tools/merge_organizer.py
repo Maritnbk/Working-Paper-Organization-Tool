@@ -27,6 +27,8 @@ MODULES = [
     "converters.excel",
     "scanner",
     "pipeline",
+    "version",
+    "updater",
     "cli",
 ]
 
