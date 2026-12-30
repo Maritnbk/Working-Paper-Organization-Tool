@@ -1138,6 +1138,8 @@ class OrganizerApp:
         self._download_status_var: tk.StringVar | None = None
         self._download_result: UpdateCheckResult | None = None
         self._download_dest_path: Path | None = None
+        self._download_started_at: float | None = None
+        self._download_thread_count = 0
 
         root.title(f"{APP_TITLE} v{APP_VERSION}")
         root.configure(bg=MAIN_BG)
@@ -1875,9 +1877,20 @@ class OrganizerApp:
             close()
             self._open_update_url(url)
 
+        thread_var: tk.StringVar | None = None
+
         def start_install() -> None:
+            threads = _updater().DOWNLOAD_MAX_THREADS
+            if thread_var is not None:
+                try:
+                    threads = int(thread_var.get().strip())
+                except (TypeError, ValueError):
+                    pass
+            threads = max(1, min(_updater().DOWNLOAD_MAX_THREADS, threads))
             close()
-            self.root.after(0, lambda: self._start_update_download(result))
+            self.root.after(
+                0, lambda: self._start_update_download(result, threads)
+            )
 
         def skip_version() -> None:
             updater = _updater()
@@ -1897,7 +1910,12 @@ class OrganizerApp:
         if can_install:
             tk.Label(
                 inner,
-                text="下载后会校验文件大小与 SHA256（若发布提供），安装前会再次确认。",
+                text=(
+                    "下载默认使用多线程分片（最多 "
+                    f"{_updater().DOWNLOAD_MAX_THREADS} 线程），服务器不支持时"
+                    "自动回退单线程；完成后校验大小与 SHA256（若发布提供），"
+                    "安装前会再次确认。"
+                ),
                 bg=CARD_BG,
                 fg=TEXT_MUTED,
                 font=(FONT, 8),
@@ -1905,6 +1923,29 @@ class OrganizerApp:
                 anchor="w",
                 wraplength=520,
             ).pack(fill="x", anchor="w", pady=(10, 0))
+            thread_row = tk.Frame(inner, bg=CARD_BG)
+            thread_row.pack(fill="x", pady=(8, 0))
+            tk.Label(
+                thread_row,
+                text=(
+                    f"下载线程数（1-{_updater().DOWNLOAD_MAX_THREADS}）："
+                ),
+                bg=CARD_BG,
+                fg=TEXT_MUTED,
+                font=(FONT, 8),
+            ).pack(side="left")
+            thread_var = tk.StringVar(
+                value=str(_updater().DOWNLOAD_MAX_THREADS)
+            )
+            tk.Spinbox(
+                thread_row,
+                from_=1,
+                to=_updater().DOWNLOAD_MAX_THREADS,
+                width=4,
+                textvariable=thread_var,
+                font=(FONT, 9),
+                justify="center",
+            ).pack(side="left", padx=(6, 0))
 
         button_row = tk.Frame(inner, bg=CARD_BG)
         button_row.pack(fill="x", pady=(16, 0))
@@ -1970,7 +2011,11 @@ class OrganizerApp:
         self.root.wait_window(dialog)
 
     # ---------- 应用内下载与安装 ----------
-    def _start_update_download(self, result: UpdateCheckResult) -> None:
+    def _start_update_download(
+        self,
+        result: UpdateCheckResult,
+        threads: int | None = None,
+    ) -> None:
         if self._downloading_update:
             messagebox.showinfo(APP_TITLE, "正在下载更新，请稍候。")
             return
@@ -2021,11 +2066,11 @@ class OrganizerApp:
         self._download_cancel_event = threading.Event()
         self._download_result = result
         self._download_dest_path = dest_path
-        self._show_download_dialog(result, dest_path)
+        self._show_download_dialog(result, dest_path, threads)
         cancel_event = self._download_cancel_event
         threading.Thread(
             target=self._run_update_download,
-            args=(result, dest_path, cancel_event),
+            args=(result, dest_path, cancel_event, threads),
             daemon=True,
         ).start()
         self.root.after(100, self._poll_download)
@@ -2035,6 +2080,7 @@ class OrganizerApp:
         result: UpdateCheckResult,
         dest_path: Path | None,
         cancel_event: threading.Event,
+        threads: int | None = None,
     ) -> None:
         updater = _updater()
         asset = updater.ReleaseAsset(
@@ -2055,6 +2101,7 @@ class OrganizerApp:
                 progress_callback=on_progress,
                 cancel_event=cancel_event,
                 user_agent=f"WorkingPaperTool/{APP_VERSION}",
+                threads=threads,
             )
         except updater.UpdateDownloadCancelled:
             self._download_queue.put(("cancelled",))
@@ -2069,6 +2116,7 @@ class OrganizerApp:
         self,
         result: UpdateCheckResult,
         dest_path: Path | None,
+        threads: int | None = None,
     ) -> None:
         dialog = tk.Toplevel(self.root)
         dialog.withdraw()
@@ -2107,7 +2155,17 @@ class OrganizerApp:
             fg=ACCENT,
             font=(FONT, 9, "bold"),
         ).pack(anchor="w", pady=(6, 0))
-        self._download_status_var = tk.StringVar(value="正在准备下载…")
+        thread_count = (
+            _updater().DOWNLOAD_MAX_THREADS if threads is None else threads
+        )
+        thread_count = max(
+            1, min(_updater().DOWNLOAD_MAX_THREADS, thread_count)
+        )
+        self._download_thread_count = thread_count
+        self._download_started_at = time.monotonic()
+        self._download_status_var = tk.StringVar(
+            value=f"正在准备下载（最多 {thread_count} 线程）…"
+        )
         tk.Label(
             inner,
             textvariable=self._download_status_var,
@@ -2260,20 +2318,31 @@ class OrganizerApp:
     def _update_download_progress(self, downloaded: int, total: int) -> None:
         if self._download_status_var is None:
             return
+        elapsed = 0.0
+        if self._download_started_at is not None:
+            elapsed = time.monotonic() - self._download_started_at
+        speed_text = ""
+        if downloaded > 0 and elapsed >= 0.2:
+            speed_text = f" · {_format_bytes(int(downloaded / elapsed))}/s"
+        thread_text = (
+            f"（最多 {self._download_thread_count} 线程）"
+            if self._download_thread_count > 1
+            else ""
+        )
         if total > 0:
             percent = max(0.0, min(100.0, downloaded * 100.0 / total))
             if self._download_progress is not None:
                 self._download_progress.configure(mode="determinate", value=percent)
             self._download_status_var.set(
-                f"正在下载… {_format_bytes(downloaded)} / "
-                f"{_format_bytes(total)}（{percent:.0f}%）"
+                f"正在下载{thread_text}… {_format_bytes(downloaded)} / "
+                f"{_format_bytes(total)}（{percent:.0f}%）{speed_text}"
             )
         else:
             if self._download_progress is not None:
                 self._download_progress.configure(mode="indeterminate")
                 self._download_progress.start(10)
             self._download_status_var.set(
-                f"正在下载… {_format_bytes(downloaded)}"
+                f"正在下载{thread_text}… {_format_bytes(downloaded)}{speed_text}"
             )
 
     def _cancel_update_download(self) -> None:

@@ -109,6 +109,132 @@ class _UrlOpener:
         return _StreamResponse(self.responses[request.full_url])  # type: ignore[attr-defined]
 
 
+class _RangeResponse:
+    def __init__(
+        self,
+        body: bytes,
+        headers: dict[str, str],
+        status: int,
+    ) -> None:
+        self._body = body
+        self._pos = 0
+        self.headers = headers
+        self.status = status
+
+    def __enter__(self) -> "_RangeResponse":
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+    def read(self, size: int = -1) -> bytes:
+        if size < 0:
+            size = len(self._body) - self._pos
+        chunk = self._body[self._pos : self._pos + size]
+        self._pos += len(chunk)
+        return chunk
+
+
+class _RangeOpener:
+    """支持 Range 的假 opener；support_ranges=False 时模拟忽略 Range。"""
+
+    def __init__(self, body: bytes, *, support_ranges: bool = True) -> None:
+        self.body = body
+        self.support_ranges = support_ranges
+        self.calls: list[str | None] = []
+        self._lock = threading.Lock()
+
+    def __call__(
+        self, request: object, timeout: float | None = None
+    ) -> _RangeResponse:
+        range_value = request.headers.get("Range")  # type: ignore[attr-defined]
+        with self._lock:
+            self.calls.append(range_value)
+        if range_value and self.support_ranges:
+            start_text, end_text = range_value[len("bytes=") :].split("-")
+            start, end = int(start_text), int(end_text)
+            chunk = self.body[start : end + 1]
+            return _RangeResponse(
+                chunk,
+                {
+                    "Content-Range": f"bytes {start}-{end}/{len(self.body)}",
+                    "Content-Length": str(len(chunk)),
+                },
+                206,
+            )
+        return _RangeResponse(
+            self.body,
+            {"Content-Length": str(len(self.body))},
+            200,
+        )
+
+
+class _FlakyRangeResponse(_RangeResponse):
+    def __init__(
+        self,
+        body: bytes,
+        headers: dict[str, str],
+        status: int,
+        fail_after: int,
+    ) -> None:
+        super().__init__(body, headers, status)
+        self._fail_after = fail_after
+        self._delivered = 0
+
+    def read(self, size: int = -1) -> bytes:
+        if self._fail_after is not None:
+            if self._delivered >= self._fail_after:
+                self._fail_after = None
+                raise TimeoutError("simulated read timeout")
+            limit = self._fail_after - self._delivered
+            if size < 0 or size > limit:
+                size = limit
+        chunk = super().read(size)
+        self._delivered += len(chunk)
+        return chunk
+
+
+class _FlakyRangeOpener(_RangeOpener):
+    """可模拟连接超时或读取中途超时的 Range opener。"""
+
+    def __init__(
+        self,
+        body: bytes,
+        *,
+        fail_open_calls: int = 0,
+        fail_read_after: int | None = None,
+    ) -> None:
+        super().__init__(body)
+        self.fail_open_calls = fail_open_calls
+        self.fail_read_after = fail_read_after
+        self.attempts = 0
+        self._read_failed = False
+        self._counter = 0
+        self._counter_lock = threading.Lock()
+
+    def __call__(
+        self, request: object, timeout: float | None = None
+    ) -> _RangeResponse:
+        with self._counter_lock:
+            self.attempts += 1
+            index = self._counter
+            self._counter += 1
+        if index < self.fail_open_calls:
+            raise TimeoutError("simulated open timeout")
+        response = super().__call__(request, timeout)
+        if self.fail_read_after is not None:
+            with self._counter_lock:
+                if not self._read_failed:
+                    self._read_failed = True
+                    return _FlakyRangeResponse(
+                        response._body,
+                        response.headers,
+                        response.status,
+                        self.fail_read_after,
+                    )
+        return response
+
+
 def _release_payload(**overrides: object) -> dict:
     payload: dict = {
         "tag_name": "v1.1.0",
@@ -295,6 +421,197 @@ class FetchTests(unittest.TestCase):
 
 
 class DownloadTests(unittest.TestCase):
+    def test_split_ranges_and_thread_limits(self):
+        self.assertEqual(updater.DOWNLOAD_MAX_THREADS, 32)
+        self.assertEqual(
+            updater._split_ranges(10, 3),
+            [(0, 3), (4, 6), (7, 9)],
+        )
+        self.assertEqual(updater._split_ranges(10, 1), [(0, 9)])
+        self.assertEqual(
+            updater._resolve_download_threads(0, 99),
+            updater.DOWNLOAD_MAX_THREADS,
+        )
+        self.assertEqual(updater._resolve_download_threads(1024, 99), 1)
+        self.assertEqual(
+            updater._resolve_download_threads(1024 * 1024, 99), 4
+        )
+        max_threads = updater.DOWNLOAD_MAX_THREADS
+        self.assertEqual(
+            updater._resolve_download_threads(1024 * 1024 * 1024, 99),
+            max_threads,
+        )
+        self.assertEqual(
+            updater._resolve_download_threads(1024 * 1024 * 1024, None), 32
+        )
+
+    def test_retry_delay_uses_random_jitter(self):
+        with (
+            patch.object(updater, "DOWNLOAD_RETRY_DELAY", 1.0),
+            patch.object(updater, "DOWNLOAD_RETRY_MAX_DELAY", 5.0),
+            patch.object(
+                updater.random, "uniform", return_value=0.0
+            ) as jitter,
+        ):
+            updater._wait_before_retry(3, None, threading.Event())
+        jitter.assert_called_once_with(2.0, 4.0)
+
+    def test_download_update_parallel_ranges(self):
+        body = bytes(range(256)) * 4096  # 1 MiB
+        digest = hashlib.sha256(body).hexdigest()
+        asset = ReleaseAsset(
+            name="app.exe",
+            download_url="https://example.com/app.exe",
+            size=len(body),
+            sha256=digest,
+        )
+        progress: list[tuple[int, int]] = []
+        with tempfile.TemporaryDirectory() as td:
+            opener = _RangeOpener(body)
+            result = download_update(
+                asset,
+                dest_dir=Path(td),
+                opener=opener,
+                threads=4,
+                progress_callback=lambda d, t: progress.append((d, t)),
+            )
+            self.assertEqual(len(opener.calls), 4)
+            self.assertTrue(
+                all(call and call.startswith("bytes=") for call in opener.calls)
+            )
+            self.assertEqual(result.path.read_bytes(), body)
+            self.assertEqual(result.sha256, digest)
+            self.assertEqual(progress[0], (0, len(body)))
+            self.assertEqual(progress[-1], (len(body), len(body)))
+            self.assertFalse(result.path.with_name("app.exe.part").exists())
+
+    def test_download_update_retries_timed_out_range_open(self):
+        body = bytes(range(256)) * 4096  # 1 MiB
+        digest = hashlib.sha256(body).hexdigest()
+        asset = ReleaseAsset(
+            name="app.exe",
+            download_url="https://example.com/app.exe",
+            size=len(body),
+            sha256=digest,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            opener = _FlakyRangeOpener(body, fail_open_calls=1)
+            with patch.object(updater, "DOWNLOAD_RETRY_DELAY", 0.0):
+                result = download_update(
+                    asset,
+                    dest_dir=Path(td),
+                    opener=opener,
+                    threads=4,
+                )
+            self.assertGreater(opener.attempts, 4)
+            self.assertEqual(result.path.read_bytes(), body)
+            self.assertEqual(result.sha256, digest)
+            self.assertFalse(result.path.with_name("app.exe.part").exists())
+
+    def test_download_update_resumes_range_after_midstream_timeout(self):
+        body = bytes(range(256)) * 4096  # 1 MiB
+        digest = hashlib.sha256(body).hexdigest()
+        asset = ReleaseAsset(
+            name="app.exe",
+            download_url="https://example.com/app.exe",
+            size=len(body),
+            sha256=digest,
+        )
+        fail_after = 100_000
+        with tempfile.TemporaryDirectory() as td:
+            opener = _FlakyRangeOpener(body, fail_read_after=fail_after)
+            with patch.object(updater, "DOWNLOAD_RETRY_DELAY", 0.0):
+                result = download_update(
+                    asset,
+                    dest_dir=Path(td),
+                    opener=opener,
+                    threads=4,
+                )
+            self.assertGreater(opener.attempts, 4)
+            first = opener.calls[0]
+            self.assertIsNotNone(first)
+            start_text, end_text = first[len("bytes=") :].split("-")
+            retry_range = (
+                f"bytes={int(start_text) + fail_after}-{end_text}"
+            )
+            self.assertIn(retry_range, opener.calls)
+            self.assertEqual(result.path.read_bytes(), body)
+            self.assertEqual(result.sha256, digest)
+            self.assertFalse(result.path.with_name("app.exe.part").exists())
+
+    def test_download_update_fails_after_range_retries_exhausted(self):
+        body = bytes(range(256)) * 4096  # 1 MiB
+        asset = ReleaseAsset(
+            name="app.exe",
+            download_url="https://example.com/app.exe",
+            size=len(body),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            opener = _FlakyRangeOpener(body, fail_open_calls=1_000_000)
+            with patch.object(updater, "DOWNLOAD_RETRY_DELAY", 0.0):
+                with self.assertRaises(UpdateDownloadError) as ctx:
+                    download_update(
+                        asset,
+                        dest_dir=Path(td),
+                        opener=opener,
+                        threads=4,
+                    )
+            self.assertIn("自动重试", str(ctx.exception))
+            self.assertGreaterEqual(
+                opener.attempts, updater.DOWNLOAD_MAX_RETRIES + 1
+            )
+            self.assertFalse((Path(td) / "app.exe").exists())
+            self.assertFalse((Path(td) / "app.exe.part").exists())
+
+    def test_download_update_falls_back_without_range_support(self):
+        body = bytes(range(256)) * 4096  # 1 MiB
+        digest = hashlib.sha256(body).hexdigest()
+        asset = ReleaseAsset(
+            name="app.exe",
+            download_url="https://example.com/app.exe",
+            size=len(body),
+            sha256=digest,
+        )
+        progress: list[tuple[int, int]] = []
+        with tempfile.TemporaryDirectory() as td:
+            opener = _RangeOpener(body, support_ranges=False)
+            result = download_update(
+                asset,
+                dest_dir=Path(td),
+                opener=opener,
+                threads=4,
+                progress_callback=lambda d, t: progress.append((d, t)),
+            )
+            self.assertTrue(any(call is None for call in opener.calls))
+            self.assertGreaterEqual(sum(1 for call in opener.calls if call), 1)
+            self.assertEqual(result.path.read_bytes(), body)
+            self.assertEqual(result.sha256, digest)
+            self.assertEqual(progress[0], (0, len(body)))
+            self.assertEqual(progress[-1], (len(body), len(body)))
+            self.assertFalse(result.path.with_name("app.exe.part").exists())
+
+    def test_download_update_respects_preset_cancel_in_parallel(self):
+        body = bytes(range(256)) * 4096  # 1 MiB
+        asset = ReleaseAsset(
+            name="app.exe",
+            download_url="https://example.com/app.exe",
+            size=len(body),
+        )
+        event = threading.Event()
+        event.set()
+        with tempfile.TemporaryDirectory() as td:
+            opener = _RangeOpener(body)
+            with self.assertRaises(UpdateDownloadCancelled):
+                download_update(
+                    asset,
+                    dest_dir=Path(td),
+                    opener=opener,
+                    threads=4,
+                    cancel_event=event,
+                )
+            self.assertFalse((Path(td) / "app.exe").exists())
+            self.assertFalse((Path(td) / "app.exe.part").exists())
+
     def test_proxied_download_url_prefixes_github_asset(self):
         original = (
             "https://github.com/Maritnbk/Working-Paper-Organization-Tool/"

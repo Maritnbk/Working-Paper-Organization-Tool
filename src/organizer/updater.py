@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import json
 import hashlib
+import http.client
 import os
+import random
 import re
 import ssl
 import subprocess
@@ -46,6 +48,20 @@ AUTO_CHECK_INTERVAL = 24 * 60 * 60
 DOWNLOAD_TIMEOUT = 30.0
 DOWNLOAD_CHUNK_SIZE = 64 * 1024
 MAX_CHECKSUM_BYTES = 256 * 1024
+DOWNLOAD_MAX_THREADS = 32
+DOWNLOAD_MIN_PART_SIZE = 256 * 1024
+DOWNLOAD_PROGRESS_INTERVAL = 0.1
+DOWNLOAD_MAX_RETRIES = 4
+DOWNLOAD_RETRY_DELAY = 0.5
+DOWNLOAD_RETRY_MAX_DELAY = 5.0
+_RETRYABLE_HTTP_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
+_RETRYABLE_NETWORK_ERRORS = (
+    urllib.error.URLError,
+    TimeoutError,
+    ConnectionError,
+    http.client.HTTPException,
+    ssl.SSLError,
+)
 
 STATE_DIR_NAME = "WorkingPaperTool"
 STATE_FILE_NAME = "update_state.json"
@@ -427,6 +443,326 @@ def _remove_quietly(path: Path) -> None:
         pass
 
 
+class _RangeNotSupported(Exception):
+    """服务器未按 Range 返回 206，需要回退到单线程整文件下载。"""
+
+
+_CONTENT_RANGE_RE = re.compile(
+    r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _resolve_download_threads(total: int, threads: int | None) -> int:
+    """把线程数限制在 1..DOWNLOAD_MAX_THREADS，并按分片大小下限收敛。"""
+    value = DOWNLOAD_MAX_THREADS if threads is None else threads
+    if isinstance(value, bool) or not isinstance(value, int):
+        value = DOWNLOAD_MAX_THREADS
+    value = max(1, min(DOWNLOAD_MAX_THREADS, value))
+    if total > 0:
+        value = min(value, max(1, total // DOWNLOAD_MIN_PART_SIZE))
+    return value
+
+
+def _split_ranges(total: int, parts: int) -> list[tuple[int, int]]:
+    """把 total 字节均分为 parts 个闭区间 [(start, end), ...]。"""
+    if parts <= 1 or total <= 0:
+        return [(0, max(0, total - 1))]
+    base, extra = divmod(total, parts)
+    ranges: list[tuple[int, int]] = []
+    start = 0
+    for index in range(parts):
+        size = base + (1 if index < extra else 0)
+        ranges.append((start, start + size - 1))
+        start += size
+    return ranges
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class _DownloadProgress:
+    """线程安全的进度汇总；并行下载时限制回调频率。"""
+
+    def __init__(
+        self,
+        callback: Callable[[int, int], None] | None,
+        total: int,
+    ) -> None:
+        self._callback = callback
+        self._total = total
+        self._downloaded = 0
+        self._lock = threading.Lock()
+        self._last_notify = time.monotonic()
+
+    def add(self, amount: int) -> None:
+        with self._lock:
+            self._downloaded += amount
+            now = time.monotonic()
+            if now - self._last_notify < DOWNLOAD_PROGRESS_INTERVAL:
+                return
+            self._last_notify = now
+            _notify_progress(self._callback, self._downloaded, self._total)
+
+    def flush(self) -> None:
+        with self._lock:
+            _notify_progress(self._callback, self._downloaded, self._total)
+
+
+def _check_range_response(
+    response: object,
+    start: int,
+    end: int,
+    total: int,
+) -> None:
+    """校验分片响应确实是请求的 206 区间；否则抛 _RangeNotSupported。"""
+    status = getattr(response, "status", None)
+    if status is None:
+        getcode = getattr(response, "getcode", None)
+        if callable(getcode):
+            status = getcode()
+    if status != 206:
+        raise _RangeNotSupported(f"HTTP {status}")
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return
+    value = headers.get("Content-Range")
+    if not value:
+        return
+    match = _CONTENT_RANGE_RE.match(str(value))
+    if match is None:
+        raise _RangeNotSupported("Content-Range 格式异常")
+    if int(match.group(1)) != start or int(match.group(2)) != end:
+        raise _RangeNotSupported("Content-Range 与请求分片不一致")
+    total_text = match.group(3)
+    if total_text != "*" and int(total_text) != total:
+        raise _RangeNotSupported("Content-Range 总大小与预期不一致")
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(exc.reason, TimeoutError)
+    return False
+
+
+def _wait_before_retry(
+    attempt: int,
+    cancel_event: threading.Event | None,
+    abort: threading.Event,
+) -> None:
+    """分片重试前的指数退避加随机抖动；期间仍响应取消和整体失败。"""
+    base_delay = min(
+        DOWNLOAD_RETRY_DELAY * (2 ** (attempt - 1)),
+        DOWNLOAD_RETRY_MAX_DELAY,
+    )
+    # 抖动取基数的 50%~100%，避免多个分片在同一时刻重试。
+    delay = random.uniform(base_delay * 0.5, base_delay)
+    deadline = time.monotonic() + delay
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        if cancel_event is not None and cancel_event.is_set():
+            raise UpdateDownloadCancelled("已取消下载。")
+        if abort.is_set():
+            return
+        time.sleep(min(0.1, remaining))
+
+
+def _download_parallel(
+    url: str,
+    part_path: Path,
+    total: int,
+    threads: int,
+    *,
+    timeout: float,
+    opener,
+    user_agent: str,
+    progress_callback: Callable[[int, int], None] | None,
+    cancel_event: threading.Event | None,
+) -> tuple[int, int, str]:
+    """按 Range 分片并行下载到预分配文件；返回 (已下载, 总大小, SHA256)。"""
+    ranges = _split_ranges(total, threads)
+    _notify_progress(progress_callback, 0, total)
+    with part_path.open("wb") as handle:
+        handle.truncate(total)
+    open_url = opener or urllib.request.urlopen
+    abort = threading.Event()
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+    progress = _DownloadProgress(progress_callback, total)
+
+    def worker(start: int, end: int) -> None:
+        try:
+            with part_path.open("r+b") as handle:
+                handle.seek(start)
+                current = start
+                attempts = 0
+                while current <= end:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise UpdateDownloadCancelled("已取消下载。")
+                    if abort.is_set():
+                        return
+                    request = urllib.request.Request(
+                        url,
+                        headers={
+                            "User-Agent": user_agent,
+                            "Range": f"bytes={current}-{end}",
+                        },
+                    )
+                    try:
+                        with open_url(request, timeout=timeout) as response:
+                            _check_range_response(
+                                response, current, end, total
+                            )
+                            while current <= end:
+                                if (
+                                    cancel_event is not None
+                                    and cancel_event.is_set()
+                                ):
+                                    raise UpdateDownloadCancelled(
+                                        "已取消下载。"
+                                    )
+                                if abort.is_set():
+                                    return
+                                chunk = response.read(
+                                    min(
+                                        DOWNLOAD_CHUNK_SIZE,
+                                        end - current + 1,
+                                    )
+                                )
+                                if not chunk:
+                                    raise http.client.IncompleteRead(
+                                        b"", end - current + 1
+                                    )
+                                handle.write(chunk)
+                                current += len(chunk)
+                                progress.add(len(chunk))
+                                attempts = 0
+                            handle.flush()
+                    except _RangeNotSupported:
+                        raise
+                    except UpdateDownloadCancelled:
+                        raise
+                    except urllib.error.HTTPError as exc:
+                        if exc.code not in _RETRYABLE_HTTP_CODES:
+                            raise
+                        exc.close()
+                        attempts += 1
+                        if attempts > DOWNLOAD_MAX_RETRIES:
+                            raise UpdateDownloadError(
+                                f"分片下载失败（HTTP {exc.code}），已自动重试 "
+                                f"{DOWNLOAD_MAX_RETRIES} 次仍失败，"
+                                "请稍后重试。"
+                            ) from exc
+                        _wait_before_retry(attempts, cancel_event, abort)
+                    except _RETRYABLE_NETWORK_ERRORS as exc:
+                        attempts += 1
+                        if attempts > DOWNLOAD_MAX_RETRIES:
+                            if _is_timeout_error(exc):
+                                raise UpdateDownloadError(
+                                    "分片下载超时，已自动重试 "
+                                    f"{DOWNLOAD_MAX_RETRIES} 次仍失败，"
+                                    "请稍后重试。"
+                                ) from exc
+                            raise UpdateDownloadError(
+                                "分片下载失败，已自动重试 "
+                                f"{DOWNLOAD_MAX_RETRIES} 次仍失败，"
+                                "请检查网络后重试。"
+                            ) from exc
+                        _wait_before_retry(attempts, cancel_event, abort)
+                        handle.seek(current)
+        except BaseException as exc:  # noqa: BLE001 - 汇总到主线程统一处理
+            with errors_lock:
+                if not errors:
+                    errors.append(exc)
+            abort.set()
+
+    workers = [
+        threading.Thread(
+            target=worker,
+            args=(start, end),
+            daemon=True,
+            name=f"wpo-download-{index}",
+        )
+        for index, (start, end) in enumerate(ranges)
+    ]
+    for item in workers:
+        item.start()
+    for item in workers:
+        item.join()
+    if errors:
+        raise errors[0]
+    progress.flush()
+    with part_path.open("r+b") as handle:
+        handle.flush()
+        os.fsync(handle.fileno())
+    return total, total, _file_sha256(part_path)
+
+
+def _download_single(
+    url: str,
+    part_path: Path,
+    total: int,
+    asset_size: int,
+    *,
+    timeout: float,
+    opener,
+    user_agent: str,
+    progress_callback: Callable[[int, int], None] | None,
+    cancel_event: threading.Event | None,
+) -> tuple[int, int, str]:
+    """单线程整文件下载；返回 (已下载, 总大小, SHA256)。"""
+    try:
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": user_agent},
+        )
+    except ValueError as exc:
+        raise UpdateDownloadError("下载地址无效。") from exc
+    open_url = opener or urllib.request.urlopen
+    downloaded = 0
+    digest = hashlib.sha256()
+    with open_url(request, timeout=timeout) as response:
+        headers = getattr(response, "headers", None)
+        if total <= 0 and headers is not None:
+            try:
+                header_size = int(headers.get("Content-Length", ""))
+            except (TypeError, ValueError):
+                header_size = 0
+            if header_size > 0:
+                total = header_size
+        _notify_progress(progress_callback, 0, total)
+        with part_path.open("wb") as handle:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise UpdateDownloadCancelled("已取消下载。")
+                chunk = response.read(DOWNLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                handle.write(chunk)
+                downloaded += len(chunk)
+                digest.update(chunk)
+                if asset_size > 0 and downloaded > asset_size:
+                    raise UpdateDownloadError("下载文件大小超出预期，已取消。")
+                _notify_progress(progress_callback, downloaded, total)
+            handle.flush()
+            os.fsync(handle.fileno())
+    if cancel_event is not None and cancel_event.is_set():
+        raise UpdateDownloadCancelled("已取消下载。")
+    return downloaded, total, digest.hexdigest()
+
+
 def download_update(
     asset: ReleaseAsset,
     *,
@@ -438,8 +774,13 @@ def download_update(
     timeout: float = DOWNLOAD_TIMEOUT,
     opener=None,
     user_agent: str = "WorkingPaperTool",
+    threads: int | None = None,
 ) -> DownloadResult:
-    """下载 Windows exe 更新包，校验大小与 SHA256，支持进度回调和取消。"""
+    """下载 Windows exe 更新包，校验大小与 SHA256，支持进度回调和取消。
+
+    已知文件大小时默认按最多 DOWNLOAD_MAX_THREADS 个连接做 Range 分片下载；
+    服务器不支持 Range 时自动回退到单线程整文件下载。
+    """
     filename = Path(asset.name).name
     if not filename or filename != asset.name or not filename.lower().endswith(".exe"):
         raise UpdateDownloadError("更新文件名称无效。")
@@ -474,50 +815,53 @@ def download_update(
             raise UpdateDownloadError("校验信息不一致，已取消下载。")
         expected_sha = checksum
 
-    try:
-        request = urllib.request.Request(
-            download_url,
-            headers={"User-Agent": user_agent},
-        )
-    except ValueError as exc:
-        raise UpdateDownloadError("下载地址无效。") from exc
-    open_url = opener or urllib.request.urlopen
     part_path = dest_path.with_name(dest_path.name + ".part")
     total = asset.size if asset.size > 0 else 0
-    downloaded = 0
-    digest = hashlib.sha256()
+    thread_count = _resolve_download_threads(total, threads)
     try:
         dest_path.parent.mkdir(parents=True, exist_ok=True)
-        with open_url(request, timeout=timeout) as response:
-            headers = getattr(response, "headers", None)
-            if total <= 0 and headers is not None:
-                try:
-                    header_size = int(headers.get("Content-Length", ""))
-                except (TypeError, ValueError):
-                    header_size = 0
-                if header_size > 0:
-                    total = header_size
-            _notify_progress(progress_callback, 0, total)
-            with part_path.open("wb") as handle:
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise UpdateDownloadCancelled("已取消下载。")
-                    chunk = response.read(DOWNLOAD_CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    handle.write(chunk)
-                    downloaded += len(chunk)
-                    digest.update(chunk)
-                    if asset.size > 0 and downloaded > asset.size:
-                        raise UpdateDownloadError("下载文件大小超出预期，已取消。")
-                    _notify_progress(progress_callback, downloaded, total)
-                handle.flush()
-                os.fsync(handle.fileno())
-        if cancel_event is not None and cancel_event.is_set():
-            raise UpdateDownloadCancelled("已取消下载。")
+        if total > 0 and thread_count > 1:
+            try:
+                downloaded, total, actual_sha = _download_parallel(
+                    download_url,
+                    part_path,
+                    total,
+                    thread_count,
+                    timeout=timeout,
+                    opener=opener,
+                    user_agent=user_agent,
+                    progress_callback=progress_callback,
+                    cancel_event=cancel_event,
+                )
+            except _RangeNotSupported:
+                _remove_quietly(part_path)
+                downloaded, total, actual_sha = _download_single(
+                    download_url,
+                    part_path,
+                    total,
+                    asset.size,
+                    timeout=timeout,
+                    opener=opener,
+                    user_agent=user_agent,
+                    progress_callback=progress_callback,
+                    cancel_event=cancel_event,
+                )
+        else:
+            downloaded, total, actual_sha = _download_single(
+                download_url,
+                part_path,
+                total,
+                asset.size,
+                timeout=timeout,
+                opener=opener,
+                user_agent=user_agent,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+            )
         if asset.size > 0 and downloaded != asset.size:
             raise UpdateDownloadError("下载文件大小不匹配，请重试。")
-        actual_sha = digest.hexdigest()
+        if total > 0 and downloaded != total:
+            raise UpdateDownloadError("下载文件大小不匹配，请重试。")
         if expected_sha and actual_sha != expected_sha:
             raise UpdateDownloadError(
                 "下载文件校验失败，文件可能已损坏或被篡改，已删除。"
