@@ -22,6 +22,7 @@
 ### Windows 图形界面（免安装）
 
 从 [Releases](https://github.com/Maritnbk/Working-Paper-Organization-Tool/releases/latest) 下载 `Working-Paper-Organization-Tool-v*.exe`，双击运行即可，不需要安装 Python 或其它依赖。
+各版本的变更、验证和发布信息见 [CHANGELOG.md](CHANGELOG.md)。
 
 界面操作：
 
@@ -161,6 +162,7 @@ PYTHONPATH=src python3 -m organizer <目标文件或文件夹> [选项]
 │   └── test_build.py        # 构建链冒烟测试
 ├── 界面预览.png
 ├── 弹窗预览.png
+├── CHANGELOG.md             # 版本变更与发布记录
 ├── README.md
 └── .gitignore
 ```
@@ -206,6 +208,7 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed ^
 - 将附件命名为 `Working-Paper-Organization-Tool-vX.Y.Z.exe`；
 - 可选：附加 `SHA256SUMS.txt`（每行 `<sha256>  <附件文件名>`），客户端会优先用它校验下载文件；也可在资产中提供 `sha256:<hex>` 的 digest；
 - 在 Release 正文中填写更新说明，客户端会直接展示。
+- 同步在 `CHANGELOG.md` 顶部新增版本记录，填写变更、验证和发布信息。
 
 ## 测试
 
