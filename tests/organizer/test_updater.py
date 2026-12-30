@@ -37,6 +37,7 @@ from organizer.updater import (
     mark_checked,
     parse_checksums,
     parse_version,
+    proxied_download_url,
     save_state,
     select_release_asset,
     select_download_url,
@@ -294,6 +295,111 @@ class FetchTests(unittest.TestCase):
 
 
 class DownloadTests(unittest.TestCase):
+    def test_proxied_download_url_prefixes_github_asset(self):
+        original = (
+            "https://github.com/Maritnbk/Working-Paper-Organization-Tool/"
+            "releases/download/v1.1.0/Working-Paper-Organization-Tool-v1.1.0.exe"
+        )
+        self.assertEqual(
+            proxied_download_url(original),
+            f"https://gh-proxy.org/{original}",
+        )
+
+    def test_proxied_download_url_leaves_other_urls_unchanged(self):
+        for url in (
+            "https://example.com/v1.1.0.exe",
+            "https://api.github.com/repos/Maritnbk/Working-Paper-Organization-Tool/releases/latest",
+            "",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(proxied_download_url(url), url)
+
+    def test_proxied_download_url_is_idempotent(self):
+        prefixed = (
+            "https://gh-proxy.org/https://github.com/Maritnbk/"
+            "Working-Paper-Organization-Tool/releases/download/v1.1.0/app.exe"
+        )
+        self.assertEqual(proxied_download_url(prefixed), prefixed)
+
+    def test_build_result_prefixes_github_asset_and_checksums(self):
+        base = (
+            "https://github.com/Maritnbk/Working-Paper-Organization-Tool/"
+            "releases/download/v1.1.0/"
+        )
+        release = _release_payload(
+            assets=[
+                {
+                    "name": "Working-Paper-Organization-Tool-v1.1.0.exe",
+                    "browser_download_url": base + "Working-Paper-Organization-Tool-v1.1.0.exe",
+                    "size": 42,
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": base + "SHA256SUMS.txt",
+                },
+            ]
+        )
+        result = build_result("1.0.0", release)
+        self.assertEqual(
+            result.download_url,
+            f"https://gh-proxy.org/{base}Working-Paper-Organization-Tool-v1.1.0.exe",
+        )
+        self.assertEqual(
+            result.checksums_url,
+            f"https://gh-proxy.org/{base}SHA256SUMS.txt",
+        )
+        self.assertEqual(result.release_url, release["html_url"])
+
+    def test_download_update_uses_proxied_github_url(self):
+        body = b"exe-content" * 4
+        digest = hashlib.sha256(body).hexdigest()
+        raw_url = (
+            "https://github.com/Maritnbk/Working-Paper-Organization-Tool/"
+            "releases/download/v1.1.0/app.exe"
+        )
+        proxied_url = f"https://gh-proxy.org/{raw_url}"
+        asset = ReleaseAsset(
+            name="app.exe",
+            download_url=raw_url,
+            size=len(body),
+            sha256=digest,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            opener = _UrlOpener({proxied_url: body})
+            result = download_update(asset, dest_dir=Path(td), opener=opener)
+            self.assertEqual(opener.calls, [proxied_url])
+            self.assertEqual(result.sha256, digest)
+
+    def test_download_update_fetches_checksums_via_proxy(self):
+        body = b"x" * 10
+        digest = hashlib.sha256(body).hexdigest()
+        asset = ReleaseAsset(
+            name="app.exe",
+            download_url="https://example.com/app.exe",
+            size=len(body),
+        )
+        raw_checksums_url = (
+            "https://github.com/Maritnbk/Working-Paper-Organization-Tool/"
+            "releases/download/v1.1.0/SHA256SUMS.txt"
+        )
+        proxied_checksums_url = f"https://gh-proxy.org/{raw_checksums_url}"
+        with tempfile.TemporaryDirectory() as td:
+            opener = _UrlOpener(
+                {
+                    proxied_checksums_url: f"{digest}  app.exe\n".encode("utf-8"),
+                    "https://example.com/app.exe": body,
+                }
+            )
+            result = download_update(
+                asset,
+                dest_dir=Path(td),
+                checksums_url=raw_checksums_url,
+                opener=opener,
+            )
+            self.assertEqual(opener.calls[0], proxied_checksums_url)
+            self.assertTrue(result.checksum_verified)
+            self.assertEqual(result.sha256, digest)
+
     def test_select_release_asset_and_checksums(self):
         digest = "a" * 64
         release = _release_payload(

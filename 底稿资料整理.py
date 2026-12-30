@@ -6667,7 +6667,7 @@ def process_tasks(tasks: list[Task], cfg: PdfConfig, rotate_landscape: bool, dry
     return stats
 
 # ===== 整理器模块：version.py =====
-APP_VERSION = '1.2.1'
+APP_VERSION = '1.2.2'
 
 # ===== 整理器模块：updater.py =====
 import json
@@ -6681,6 +6681,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -6688,6 +6689,8 @@ from typing import Callable
 REPO = 'Maritnbk/Working-Paper-Organization-Tool'
 RELEASES_API_URL = f'https://api.github.com/repos/{REPO}/releases/latest'
 RELEASES_PAGE_URL = f'https://github.com/{REPO}/releases/latest'
+DOWNLOAD_PROXY_PREFIX = 'https://gh-proxy.org/'
+_GITHUB_DOWNLOAD_HOSTS = frozenset({'github.com', 'www.github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com', 'raw.githubusercontent.com', 'gist.githubusercontent.com', 'codeload.github.com'})
 REQUEST_TIMEOUT = 8.0
 MAX_RESPONSE_BYTES = 1024 * 1024
 AUTO_CHECK_INTERVAL = 24 * 60 * 60
@@ -6763,6 +6766,25 @@ def is_newer(latest: str, current: str) -> bool:
         return False
     return latest_parsed > current_parsed
 
+def proxied_download_url(url: str) -> str:
+    """为 GitHub 文件下载地址加上加速前缀；其他地址原样返回。"""
+    if not isinstance(url, str):
+        return ''
+    text = url.strip()
+    if not text:
+        return ''
+    if text.lower().startswith(DOWNLOAD_PROXY_PREFIX):
+        return text
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError:
+        return text
+    if parts.scheme.lower() not in ('http', 'https'):
+        return text
+    if (parts.hostname or '').lower() not in _GITHUB_DOWNLOAD_HOSTS:
+        return text
+    return DOWNLOAD_PROXY_PREFIX + text
+
 def _error_result(current_version: str, message: str) -> UpdateCheckResult:
     return UpdateCheckResult(status='error', current_version=current_version, error=message)
 
@@ -6825,7 +6847,7 @@ def select_release_asset(release: dict, latest_version: str) -> ReleaseAsset | N
         size_value = asset.get('size')
         size = size_value if isinstance(size_value, int) and (not isinstance(size_value, bool)) and (size_value >= 0) else 0
         sha256 = _normalize_sha256(asset.get('digest')) or _normalize_sha256(asset.get('sha256'))
-        item = ReleaseAsset(name=name, download_url=url, size=size, sha256=sha256)
+        item = ReleaseAsset(name=name, download_url=proxied_download_url(url), size=size, sha256=sha256)
         if name.lower() == expected:
             return item
         if first_exe is None and name.lower().endswith('.exe'):
@@ -6844,7 +6866,7 @@ def select_checksums_url(release: dict) -> str:
         if name in ('sha256sums.txt', 'sha256sums'):
             url = str(asset.get('browser_download_url') or '')
             if url:
-                return url
+                return proxied_download_url(url)
     return ''
 
 def select_download_url(release: dict, latest_version: str) -> str:
@@ -6909,6 +6931,7 @@ def parse_checksums(text: str) -> dict[str, str]:
 
 def fetch_checksum_file(url: str, timeout: float=REQUEST_TIMEOUT, opener=None, user_agent: str='WorkingPaperTool') -> str:
     """下载 SHA256SUMS.txt 内容；失败时抛出 UpdateDownloadError。"""
+    url = proxied_download_url(url)
     try:
         request = urllib.request.Request(url, headers={'User-Agent': user_agent})
     except ValueError as exc:
@@ -6955,7 +6978,8 @@ def download_update(asset: ReleaseAsset, *, dest_dir: Path | None=None, dest_pat
     filename = Path(asset.name).name
     if not filename or filename != asset.name or (not filename.lower().endswith('.exe')):
         raise UpdateDownloadError('更新文件名称无效。')
-    if not asset.download_url:
+    download_url = proxied_download_url(asset.download_url)
+    if not download_url:
         raise UpdateDownloadError('没有可用的下载地址。')
     if dest_path is None:
         base = Path(dest_dir) if dest_dir is not None else updates_dir()
@@ -6978,7 +7002,7 @@ def download_update(asset: ReleaseAsset, *, dest_dir: Path | None=None, dest_pat
             raise UpdateDownloadError('校验信息不一致，已取消下载。')
         expected_sha = checksum
     try:
-        request = urllib.request.Request(asset.download_url, headers={'User-Agent': user_agent})
+        request = urllib.request.Request(download_url, headers={'User-Agent': user_agent})
     except ValueError as exc:
         raise UpdateDownloadError('下载地址无效。') from exc
     open_url = opener or urllib.request.urlopen

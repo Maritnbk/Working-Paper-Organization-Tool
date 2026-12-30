@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,20 @@ from typing import Callable
 REPO = "Maritnbk/Working-Paper-Organization-Tool"
 RELEASES_API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{REPO}/releases/latest"
+# 国内直连 GitHub 下载可能不通，Release 附件与校验文件的 GitHub 下载地址
+# 统一加上加速前缀；通过该前缀访问时会自动跟随 GitHub 的重定向。
+DOWNLOAD_PROXY_PREFIX = "https://gh-proxy.org/"
+_GITHUB_DOWNLOAD_HOSTS = frozenset(
+    {
+        "github.com",
+        "www.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "raw.githubusercontent.com",
+        "gist.githubusercontent.com",
+        "codeload.github.com",
+    }
+)
 
 REQUEST_TIMEOUT = 8.0
 MAX_RESPONSE_BYTES = 1024 * 1024
@@ -124,6 +139,26 @@ def is_newer(latest: str, current: str) -> bool:
     return latest_parsed > current_parsed
 
 
+def proxied_download_url(url: str) -> str:
+    """为 GitHub 文件下载地址加上加速前缀；其他地址原样返回。"""
+    if not isinstance(url, str):
+        return ""
+    text = url.strip()
+    if not text:
+        return ""
+    if text.lower().startswith(DOWNLOAD_PROXY_PREFIX):
+        return text
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError:
+        return text
+    if parts.scheme.lower() not in ("http", "https"):
+        return text
+    if (parts.hostname or "").lower() not in _GITHUB_DOWNLOAD_HOSTS:
+        return text
+    return DOWNLOAD_PROXY_PREFIX + text
+
+
 def _error_result(current_version: str, message: str) -> UpdateCheckResult:
     return UpdateCheckResult(
         status="error",
@@ -212,7 +247,12 @@ def select_release_asset(release: dict, latest_version: str) -> ReleaseAsset | N
         sha256 = _normalize_sha256(asset.get("digest")) or _normalize_sha256(
             asset.get("sha256")
         )
-        item = ReleaseAsset(name=name, download_url=url, size=size, sha256=sha256)
+        item = ReleaseAsset(
+            name=name,
+            download_url=proxied_download_url(url),
+            size=size,
+            sha256=sha256,
+        )
         if name.lower() == expected:
             return item
         if first_exe is None and name.lower().endswith(".exe"):
@@ -232,7 +272,7 @@ def select_checksums_url(release: dict) -> str:
         if name in ("sha256sums.txt", "sha256sums"):
             url = str(asset.get("browser_download_url") or "")
             if url:
-                return url
+                return proxied_download_url(url)
     return ""
 
 
@@ -334,6 +374,7 @@ def fetch_checksum_file(
     user_agent: str = "WorkingPaperTool",
 ) -> str:
     """下载 SHA256SUMS.txt 内容；失败时抛出 UpdateDownloadError。"""
+    url = proxied_download_url(url)
     try:
         request = urllib.request.Request(url, headers={"User-Agent": user_agent})
     except ValueError as exc:
@@ -402,7 +443,8 @@ def download_update(
     filename = Path(asset.name).name
     if not filename or filename != asset.name or not filename.lower().endswith(".exe"):
         raise UpdateDownloadError("更新文件名称无效。")
-    if not asset.download_url:
+    download_url = proxied_download_url(asset.download_url)
+    if not download_url:
         raise UpdateDownloadError("没有可用的下载地址。")
 
     if dest_path is None:
@@ -434,7 +476,7 @@ def download_update(
 
     try:
         request = urllib.request.Request(
-            asset.download_url,
+            download_url,
             headers={"User-Agent": user_agent},
         )
     except ValueError as exc:
