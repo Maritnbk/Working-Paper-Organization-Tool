@@ -6683,7 +6683,7 @@ def process_tasks(tasks: list[Task], cfg: PdfConfig, rotate_landscape: bool, dry
     return stats
 
 # ===== 整理器模块：version.py =====
-APP_VERSION = '1.3.0'
+APP_VERSION = '1.4.0'
 
 # ===== 整理器模块：updater.py =====
 import json

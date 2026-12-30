@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 主题 |
 |---|---|---|
+| v1.4.0 | 2026-12-30 | Windows 打包体积与启动优化、版本号 1.4.0 |
 | v1.3.0 | 2026-12-30 | 底稿目录序号/索引号格式修复、隐藏工作表保持隐藏 |
 | v1.2.2 | 2026-12-30 | GitHub 下载链接增加 `gh-proxy.org` 加速 |
 | v1.2.1 | 2026-12-29 | 修复应用内更新后 PyInstaller 环境变量继承导致的重启失败 |
@@ -15,6 +16,35 @@
 | v1.1.0 | 2026-12-29 | 检查更新、版本提示与下载入口 |
 
 ---
+
+## [v1.4.0] - 2026-12-30
+
+本版本包含 Windows 打包体积优化、启动期懒加载、品牌图标优化和版本号提升；版本号由 `1.3.0` 升为 `1.4.0`。
+
+### 变更
+
+- 新增 `tools/build_windows.py`，固化 PyInstaller 参数、hidden-import 和 excludes，排除 pandas / numpy、Pillow AVIF / FreeType 扩展、lxml 未用子模块等。
+- 新增 `requirements-build.txt`，锁定 pymupdf 1.28.2、pillow 12.3.0、lxml 6.1.1、xlrd 1.2.0、xlwt 1.3.0、pyinstaller 6.22.3、hooks-contrib 2026.10、openpyxl 3.1.5。
+- `icon/icon.png` 从 1330×1182（1,151,580 bytes）等比压缩为 256×228（39,133 bytes）；新增 `icon/brand.png`（40×37，2,121 bytes）。
+- `organizer.cli` 改为在 `_run_cli()` / `_selftest()` 内首次使用时导入，窗口显示前不再加载 `pipeline → excel_formatter → lxml/xlrd/xlwt`。
+- `organizer.updater` 改为通过 `_updater()` 懒加载，首次检查/下载更新时才导入 `ssl`；`RELEASES_PAGE_URL` 通过 `_releases_page_url()` 懒取。
+- 圆角控件保留阶段 1 的 Pillow 抗锯齿实现；曾尝试启动期改用 Canvas `_round_rect` 回退，但因实际观感不可接受已回退。侧栏品牌图标改用预渲染 `brand.png` + `tk.PhotoImage`。
+- `gui_app.py` 增加 `WPO_STARTUP_TRACE` 启动计时和 `heavy_modules_before_idle` / `lazy_modules_before_idle` 诊断行（默认关闭）。
+- README 更新依赖安装与 Windows 打包说明；单文件脚本 `底稿资料整理.py` 从 `src/` 重新生成并更新版本号。
+- 应用版本号更新为 1.4.0。
+
+### 验证
+
+- 单文件 exe：70,968,739 → 37,623,289 bytes（−47.0%）。
+- 热启动（桌面同目录，5 次）：中位数 3,192.7 ms；阶段 1 同期 3,227.7 ms（−1.1%，噪声内）。内部 `first_idle` 中位数 359.0 ms（阶段 1 同期 533.2 ms，−32.7%）。
+- Windows 全量测试：118 个，13 跳过，1 个既有平台断言失败（与基线一致）。
+- 打包版 `--selftest`：xlsx / xls / png / webp / pdf / docx 六个合成样本全部成功，0 失败；输出隐藏表保留、PDF 为 A4。
+
+### 发布信息
+
+- Git：分支 `main`，tag `v1.4.0`。
+- 附件：`Working-Paper-Organization-Tool-v1.4.0.exe`，37,623,289 bytes，SHA256 `4dea79086a89fda553d1e1ea171454a0448efe341b7ae5530f5c6aa9ac8e555b`；另附 `SHA256SUMS.txt`。
+- [Release v1.4.0](https://github.com/Maritnbk/Working-Paper-Organization-Tool/releases/tag/v1.4.0)
 
 ## [v1.3.0] - 2026-12-30
 

@@ -2,16 +2,66 @@
 
 from __future__ import annotations
 
-import ctypes
 import os
+import sys
+import time
+
+_STARTUP_TRACE = os.environ.get("WPO_STARTUP_TRACE") == "1"
+_STARTUP_T0 = time.perf_counter()
+_STARTUP_MARKS: list[tuple[str, float]] = []
+
+
+def _startup_mark(stage: str) -> None:
+    """启动计时：仅在 WPO_STARTUP_TRACE=1 时记录，正常启动无额外行为。"""
+    if _STARTUP_TRACE:
+        _STARTUP_MARKS.append((stage, time.perf_counter() - _STARTUP_T0))
+
+
+def _startup_flush() -> None:
+    """把启动计时写入 WPO_STARTUP_TRACE_FILE（默认 %TEMP%\\wpo-startup.log）。"""
+    if not _STARTUP_TRACE:
+        return
+    _startup_mark("flush")
+    path = os.environ.get("WPO_STARTUP_TRACE_FILE") or os.path.join(
+        os.environ.get("TEMP", "."), "wpo-startup.log"
+    )
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(
+                f"python={sys.version.split()[0]} frozen={getattr(sys, 'frozen', False)}\n"
+            )
+            handle.write(f"executable={sys.executable}\n")
+            handle.write(f"argv={sys.argv!r}\n")
+            heavy = [
+                name
+                for name in ("lxml", "xlrd", "xlwt", "PIL", "ssl")
+                if name in sys.modules
+            ]
+            lazy = [
+                name
+                for name in ("organizer.cli", "organizer.updater")
+                if name in sys.modules
+            ]
+            handle.write(f"heavy_modules_before_idle={heavy}\n")
+            handle.write(f"lazy_modules_before_idle={lazy}\n")
+            for stage, seconds in _STARTUP_MARKS:
+                handle.write(f"{seconds * 1000:8.1f} ms  {stage}\n")
+    except OSError:
+        pass
+
+
+_startup_mark("module_top")
+
+import ctypes
 import queue
 import subprocess
-import sys
 import threading
 import traceback
 import webbrowser
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import ModuleType
+from typing import TYPE_CHECKING
 
 
 def _bootstrap_source_paths() -> None:
@@ -34,6 +84,7 @@ def _bootstrap_source_paths() -> None:
 
 
 _bootstrap_source_paths()
+_startup_mark("source_paths")
 
 import tkinter as tk
 import tkinter.font as tkfont
@@ -46,27 +97,29 @@ except Exception:  # pragma: no cover - 仅在缺少 Pillow 时回退
     ImageDraw = None  # type: ignore[assignment]
     ImageTk = None  # type: ignore[assignment]
 
-from organizer.cli import main as cli_main
 from organizer.scanner import default_output_root
-from organizer.updater import (
-    RELEASES_PAGE_URL,
-    ReleaseAsset,
-    UpdateDownloadCancelled,
-    UpdateDownloadError,
-    UpdateCheckResult,
-    UpdateInstallError,
-    can_write_install_dir,
-    check_for_update,
-    download_update,
-    is_self_update_supported,
-    is_version_skipped,
-    launch_update_installer,
-    load_state,
-    mark_checked,
-    save_state,
-    should_auto_check,
-)
 from organizer.version import APP_VERSION
+_startup_mark("imports_done")
+
+if TYPE_CHECKING:
+    from organizer.updater import UpdateCheckResult
+
+_UPDATER_MODULE: ModuleType | None = None
+
+
+def _updater() -> ModuleType:
+    """首次检查/下载更新时才加载 updater（其内部会导入 ssl）。"""
+    global _UPDATER_MODULE
+    if _UPDATER_MODULE is None:
+        from organizer import updater as module
+
+        _UPDATER_MODULE = module
+    return _UPDATER_MODULE
+
+
+def _releases_page_url() -> str:
+    return str(_updater().RELEASES_PAGE_URL)
+
 
 APP_TITLE = "底稿资料整理"
 
@@ -1218,17 +1271,10 @@ class OrganizerApp:
         ).pack(anchor="w", padx=12, pady=(0, 10))
 
     def _make_brand_logo(self, parent: tk.Misc) -> tk.Widget:
-        icon_path = _resource_path("icon.png")
-        if icon_path is not None:
+        brand_path = _resource_path("brand.png")
+        if brand_path is not None:
             try:
-                from PIL import Image, ImageTk
-
-                image = Image.open(icon_path).convert("RGBA")
-                bbox = image.getbbox()
-                if bbox:
-                    image = image.crop(bbox)
-                image.thumbnail((40, 40))
-                self._brand_image = ImageTk.PhotoImage(image)
+                self._brand_image = tk.PhotoImage(file=str(brand_path))
                 return tk.Label(
                     parent,
                     image=self._brand_image,
@@ -1644,8 +1690,10 @@ class OrganizerApp:
     def _start_update_check(self, manual: bool) -> None:
         if self._checking_update:
             return
-        if not manual and not should_auto_check(load_state()):
-            return
+        if not manual:
+            updater = _updater()
+            if not updater.should_auto_check(updater.load_state()):
+                return
         self._checking_update = True
         if manual and not self._running:
             self.status_var.set("正在检查更新…")
@@ -1662,9 +1710,9 @@ class OrganizerApp:
 
     def _run_update_check(self, manual: bool) -> None:
         try:
-            result = check_for_update(APP_VERSION)
+            result = _updater().check_for_update(APP_VERSION)
         except BaseException:
-            result = UpdateCheckResult(
+            result = _updater().UpdateCheckResult(
                 status="error",
                 current_version=APP_VERSION,
                 error="检查更新时发生未知错误。",
@@ -1685,8 +1733,9 @@ class OrganizerApp:
         if manual and not self._running:
             self.status_var.set("就绪")
 
+        updater = _updater()
         if result.status in ("update_available", "up_to_date"):
-            save_state(mark_checked(load_state()))
+            updater.save_state(updater.mark_checked(updater.load_state()))
 
         if result.status == "error":
             if manual:
@@ -1700,8 +1749,8 @@ class OrganizerApp:
                 )
             return
         if result.status == "update_available":
-            if not manual and is_version_skipped(
-                load_state(), result.latest_version or ""
+            if not manual and updater.is_version_skipped(
+                updater.load_state(), result.latest_version or ""
             ):
                 return
             self._show_update_dialog(result, manual)
@@ -1712,7 +1761,7 @@ class OrganizerApp:
             f"{message}\n\n是否打开 GitHub Releases 页面手动查看？",
         )
         if open_page:
-            self._open_update_url(RELEASES_PAGE_URL)
+            self._open_update_url(_releases_page_url())
 
     def _open_update_url(self, url: str) -> None:
         try:
@@ -1731,7 +1780,9 @@ class OrganizerApp:
                 f"发现新版本 v{result.latest_version}，是否前往下载？",
             ):
                 self._open_update_url(
-                    result.download_url or result.release_url or RELEASES_PAGE_URL
+                    result.download_url
+                    or result.release_url
+                    or _releases_page_url()
                 )
             return
         dialog = tk.Toplevel(self.root)
@@ -1816,7 +1867,11 @@ class OrganizerApp:
                 dialog.destroy()
 
         def open_download() -> None:
-            url = result.download_url or result.release_url or RELEASES_PAGE_URL
+            url = (
+                result.download_url
+                or result.release_url
+                or _releases_page_url()
+            )
             close()
             self._open_update_url(url)
 
@@ -1825,16 +1880,17 @@ class OrganizerApp:
             self.root.after(0, lambda: self._start_update_download(result))
 
         def skip_version() -> None:
-            save_state(
-                mark_checked(
-                    load_state(),
+            updater = _updater()
+            updater.save_state(
+                updater.mark_checked(
+                    updater.load_state(),
                     skipped_version=result.latest_version,
                 )
             )
             close()
 
         can_install = (
-            is_self_update_supported()
+            _updater().is_self_update_supported()
             and bool(result.asset_name)
             and result.download_url.lower().endswith(".exe")
         )
@@ -1918,17 +1974,19 @@ class OrganizerApp:
         if self._downloading_update:
             messagebox.showinfo(APP_TITLE, "正在下载更新，请稍候。")
             return
-        if not is_self_update_supported():
+        if not _updater().is_self_update_supported():
             self._open_update_url(
-                result.download_url or result.release_url or RELEASES_PAGE_URL
+                result.download_url
+                or result.release_url
+                or _releases_page_url()
             )
             return
         if not result.asset_name or not result.download_url.lower().endswith(".exe"):
-            self._open_update_url(result.release_url or RELEASES_PAGE_URL)
+            self._open_update_url(result.release_url or _releases_page_url())
             return
 
         dest_path: Path | None = None
-        if not can_write_install_dir():
+        if not _updater().can_write_install_dir():
             choice = messagebox.askyesnocancel(
                 APP_TITLE,
                 "当前程序所在目录不可写（可能在 Program Files 下）。\n\n"
@@ -1978,7 +2036,8 @@ class OrganizerApp:
         dest_path: Path | None,
         cancel_event: threading.Event,
     ) -> None:
-        asset = ReleaseAsset(
+        updater = _updater()
+        asset = updater.ReleaseAsset(
             name=result.asset_name,
             download_url=result.download_url,
             size=result.asset_size,
@@ -1989,7 +2048,7 @@ class OrganizerApp:
             self._download_queue.put(("progress", downloaded, total))
 
         try:
-            download_result = download_update(
+            download_result = updater.download_update(
                 asset,
                 dest_path=dest_path,
                 checksums_url=result.checksums_url,
@@ -1997,9 +2056,9 @@ class OrganizerApp:
                 cancel_event=cancel_event,
                 user_agent=f"WorkingPaperTool/{APP_VERSION}",
             )
-        except UpdateDownloadCancelled:
+        except updater.UpdateDownloadCancelled:
             self._download_queue.put(("cancelled",))
-        except UpdateDownloadError as exc:
+        except updater.UpdateDownloadError as exc:
             self._download_queue.put(("error", str(exc)))
         except BaseException:
             self._download_queue.put(("error", "下载更新时发生未知错误。"))
@@ -2149,7 +2208,7 @@ class OrganizerApp:
                 APP_TITLE,
                 "是否打开 GitHub Releases 页面手动下载？",
             ):
-                self._open_update_url(RELEASES_PAGE_URL)
+                self._open_update_url(_releases_page_url())
             return
 
         download_result = final_message[1]
@@ -2188,8 +2247,8 @@ class OrganizerApp:
             )
             return
         try:
-            launch_update_installer(download_result.path)
-        except UpdateInstallError as exc:
+            _updater().launch_update_installer(download_result.path)
+        except _updater().UpdateInstallError as exc:
             messagebox.showerror(
                 APP_TITLE,
                 f"{exc}\n\n更新文件已保存在：\n{download_result.path}",
@@ -2442,6 +2501,8 @@ class OrganizerApp:
     def _run_cli(self, args: list[str]) -> None:
         writer = _QueueWriter(self._queue)
         try:
+            from organizer.cli import main as cli_main
+
             with redirect_stdout(writer), redirect_stderr(writer):
                 rc = cli_main(args)
         except BaseException:
@@ -2540,6 +2601,8 @@ def _selftest(argv: list[str]) -> int:
     with open(logfile, "w", encoding="utf-8") as handle:
         with redirect_stdout(handle), redirect_stderr(handle):
             try:
+                from organizer.cli import main as cli_main
+
                 rc = cli_main(args)
             except BaseException:
                 traceback.print_exc(file=handle)
@@ -2551,9 +2614,18 @@ def main() -> None:
     if "--selftest" in sys.argv:
         index = sys.argv.index("--selftest")
         raise SystemExit(_selftest(sys.argv[index:]))
+    _startup_mark("main_enter")
     _enable_dpi_awareness()
     root = tk.Tk()
+    _startup_mark("tk_created")
     OrganizerApp(root)
+    _startup_mark("app_built")
+
+    def _first_idle() -> None:
+        _startup_mark("first_idle")
+        _startup_flush()
+
+    root.after_idle(_first_idle)
     root.mainloop()
 
 

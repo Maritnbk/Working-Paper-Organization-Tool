@@ -109,7 +109,7 @@ python3 底稿资料整理.py "审计资料" --margin 15 --max-image-px 2500
 建议使用 Python 3.10 或更高版本：
 
 ```bash
-python3 -m pip install lxml pymupdf pillow xlrd xlwt
+python3 -m pip install -r requirements-build.txt
 ```
 
 依赖用途：
@@ -181,25 +181,14 @@ python3 tools/build_single_file.py
 
 ### 重新打包 Windows 图形界面
 
-在 Windows 上安装 PyInstaller 和运行依赖后，在项目根目录执行：
+在 Windows 上先安装锁定版本的依赖，再运行构建脚本：
 
 ```bash
-python -m PyInstaller --noconfirm --clean --onefile --windowed ^
-  --name "底稿资料整理" ^
-  --icon "icon/icon.ico" ^
-  --add-data "icon/icon.png;." ^
-  --paths src ^
-  --hidden-import xlrd ^
-  --hidden-import xlrd.compdoc ^
-  --hidden-import xlrd.biffh ^
-  --hidden-import xlrd.formula ^
-  --hidden-import xlwt ^
-  --hidden-import fitz ^
-  --hidden-import lxml.etree ^
-  gui_app.py
+python -m pip install -r requirements-build.txt
+python tools\build_windows.py
 ```
 
-构建产物位于 `dist/底稿资料整理.exe`。Git 仓库不提交该文件，发布时作为 Release 附件上传。
+构建脚本固化了 PyInstaller 参数、hidden-import、excludes（排除 pandas/numpy 等未使用依赖）和图标资源；执行 `python tools\build_windows.py --dry-run` 可查看完整命令。构建产物位于 `dist/底稿资料整理.exe`。Git 仓库不提交该文件，发布时作为 Release 附件上传。
 
 发布新版本时请保持以下约定，检查更新功能依赖它们：
 
