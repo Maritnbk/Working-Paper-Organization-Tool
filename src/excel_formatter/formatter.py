@@ -312,6 +312,25 @@ def _ensure_workbook_view(workbook_root: etree._Element, visible_sheet_index: in
         views = etree.Element(qn("bookViews"))
         ooxml.insert_workbook_element_in_order(workbook_root, views)
 
-    if views.find(qn("workbookView")) is None:
+    view = views.find(qn("workbookView"))
+    if view is None:
         view = etree.SubElement(views, qn("workbookView"))
-        view.set("activeTab", str(visible_sheet_index))
+
+    # 有些工作簿省略 activeTab（默认指向第 0 张表），或指向一张隐藏表；
+    # 部分 Excel/WPS 会把这种隐藏表当作当前表显示出来。始终确保活动标签
+    # 落在一张可见表上；原 activeTab 本身可见时保持不动。
+    sheets = workbook_root.find(qn("sheets"))
+    active = view.get("activeTab")
+    if active is not None and sheets is not None:
+        try:
+            active_index = int(active)
+        except ValueError:
+            active_index = -1
+        sheet_elements = sheets.findall(qn("sheet"))
+        if (
+            0 <= active_index < len(sheet_elements)
+            and (sheet_elements[active_index].get("state") or "visible") == "visible"
+        ):
+            return
+
+    view.set("activeTab", str(visible_sheet_index))

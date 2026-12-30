@@ -66,6 +66,7 @@ class SheetCell:
     text: Optional[str]
     number: Optional[float]
     has_formula: bool
+    hidden: bool = False
 
 
 @dataclass(frozen=True)
@@ -172,6 +173,7 @@ def _read_rows(
     row_index = 0
     for row in ooxml.enumerate_analysis_rows(root):
         row_index = ooxml.resolve_row_index(row, row_index)
+        row_hidden = ooxml.is_true_attribute(row, "hidden")
         column = 0
         for element in ooxml.enumerate_analysis_cells(row):
             column = ooxml.resolve_column_index(element, column)
@@ -183,7 +185,7 @@ def _read_rows(
 
             last_row, last_column = merges.get((row_index, column), (row_index, column))
             rows.setdefault(row_index, []).append(
-                SheetCell(column, last_column, last_row, text, number, has_formula)
+                SheetCell(column, last_column, last_row, text, number, has_formula, row_hidden)
             )
             min_row = min(min_row, row_index)
             min_column = min(min_column, column)
@@ -255,20 +257,25 @@ def _find_header_rows(
 ) -> Tuple[int, int]:
     search_start = max(bounds.min_row, header_search_start_row if header_search_start_row is not None else bounds.min_row)
     search_end = min(search_start + 9, bounds.max_row)
-    for row in range(search_start, search_end + 1):
-        cells = rows.get(row)
-        if not cells:
-            continue
-        candidate, _ = _is_header_candidate(rows, row, cells)
-        if not candidate:
-            continue
+    # 先选可见行，避免隐藏标记行（如“calction”占位行）抢占真正表头；
+    # 如果工作簿只有隐藏表头，再回退到包含隐藏行的原逻辑。
+    for include_hidden in (False, True):
+        for row in range(search_start, search_end + 1):
+            cells = rows.get(row)
+            if not cells:
+                continue
+            if not include_hidden and any(cell.hidden for cell in cells):
+                continue
+            candidate, _ = _is_header_candidate(rows, row, cells)
+            if not candidate:
+                continue
 
-        # 表前“编制单位：…｜日期：…｜币种：…”说明行不能盖过下方真正的业务表头。
-        if _looks_like_pre_header_info_row(cells) and _has_later_strong_header_row(rows, row, search_end):
-            continue
+            # 表前“编制单位：…｜日期：…｜币种：…”说明行不能盖过下方真正的业务表头。
+            if _looks_like_pre_header_info_row(cells) and _has_later_strong_header_row(rows, row, search_end):
+                continue
 
-        header_limit = min(search_start + 5, bounds.max_row)
-        return row, _extend_header(rows, row, header_limit, cells)
+            header_limit = min(search_start + 5, bounds.max_row)
+            return row, _extend_header(rows, row, header_limit, cells)
 
     return 0, 0
 

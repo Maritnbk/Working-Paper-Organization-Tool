@@ -65,6 +65,12 @@ class RulesTests(unittest.TestCase):
         self.assertFalse(rules.includes_number_format(2))
         self.assertFalse(rules.includes_border_uniform(1))
 
+    def test_non_monetary_header_keywords(self):
+        for text in ("索引号", "索引", "页码", "页次"):
+            self.assertTrue(rules.is_non_monetary_header_text(text), text)
+        self.assertFalse(rules.is_non_monetary_header_text("索引号金额"))
+        self.assertFalse(rules.is_non_monetary_header_text("金额"))
+
 
 class PlannerTests(unittest.TestCase):
     def test_formatted_name_detection(self):
@@ -467,6 +473,31 @@ class XlsSupportTests(unittest.TestCase):
                 self.assertEqual(setup.get("paperSize"), "9")
                 self.assertEqual(setup.get("fitToWidth"), "1")
 
+    def test_hidden_sheet_stays_hidden_and_active_tab_is_visible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = os.path.join(directory, "隐藏表.xls")
+            output = os.path.join(directory, "隐藏表_已排版.xlsx")
+            xlwt = xls_support.xlwt
+            workbook = xlwt.Workbook(encoding="utf-8")
+            hidden = workbook.add_sheet("dxnsjtempsheet")
+            hidden.write(0, 0, "隐藏表")
+            hidden.visibility = 1
+            visible = workbook.add_sheet("审计底稿目录")
+            visible.write(0, 0, "序号")
+            visible.write(0, 1, "索引号")
+            visible.write(1, 0, 1)
+            visible.write(1, 1, 1000)
+            workbook.save(source)
+
+            format_file(source, output)
+
+            root = _load(output, "xl/workbook.xml")
+            sheets = {sheet.get("name"): sheet for sheet in root.iter(_M + "sheet")}
+            self.assertEqual(sheets["dxnsjtempsheet"].get("state"), "hidden")
+            self.assertIn(sheets["审计底稿目录"].get("state"), (None, "visible"))
+            view = root.find(f"{_M}bookViews/{_M}workbookView")
+            self.assertEqual(view.get("activeTab"), "1")
+
     def test_xls_to_xls_output_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             source = os.path.join(directory, "旧表.xls")
@@ -533,6 +564,132 @@ class XlsSupportTests(unittest.TestCase):
                 handle.write(b"not a workbook")
             request = BatchRequest(mode=InputMode.FILES, selected_files=(xlsm,))
             self.assertEqual(len(find_skipped_legacy_files(request)), 1)
+
+
+class HiddenHeaderNumberFormatTests(unittest.TestCase):
+    """隐藏标记行不能抢占表头，序号/索引号列应保留原数字格式。"""
+
+    def _make_hidden_marker_xls(self, path):
+        xlwt = xls_support.xlwt
+        workbook = xlwt.Workbook(encoding="utf-8")
+
+        serial_style = xlwt.XFStyle()
+        serial_style.num_format_str = "0_  "
+
+        sheet = workbook.add_sheet("审计底稿目录")
+        sheet.write(0, 0, "---表名---")
+        sheet.row(0).hidden = True
+        sheet.write(1, 0, "calction")
+        sheet.write(1, 1, "calction")
+        sheet.row(1).hidden = True
+        sheet.write(2, 0, "审计底稿目录")
+        sheet.write(3, 0, "编制单位：测试公司")
+        headers = ("是否修改", "序号", "底稿名称", "是否适用", "索引号", "页次")
+        for column, text in enumerate(headers, start=1):
+            sheet.write(4, column, text)
+        sheet.write(5, 1, "是否修改")
+        sheet.write(5, 2, "底稿显示名称")
+        sheet.write(5, 5, "索引号")
+        sheet.write(5, 6, "页次")
+        sheet.row(5).hidden = True
+        sheet.write(6, 2, 0, serial_style)
+        sheet.row(6).hidden = True
+        sheet.write(7, 1, "否")
+        sheet.write(7, 2, 1, serial_style)
+        sheet.write(7, 3, "名称A")
+        sheet.write(7, 4, "是")
+        sheet.write(7, 5, 1000)
+        sheet.write(7, 6, 1)
+        sheet.write(8, 1, "否")
+        sheet.write(8, 2, 2, serial_style)
+        sheet.write(8, 3, "名称B")
+        sheet.write(8, 4, "是")
+        sheet.write(8, 5, 1100)
+        sheet.write(8, 6, 2)
+
+        hidden_sheet = workbook.add_sheet("永久性档案清单")
+        hidden_sheet.write(0, 1, "是否修改")
+        hidden_sheet.write(0, 2, "序号")
+        hidden_sheet.write(0, 3, "底稿名称")
+        hidden_sheet.write(0, 4, "索引号")
+        hidden_sheet.write(0, 5, "页次")
+        hidden_sheet.write(1, 2, 0, serial_style)
+        hidden_sheet.row(1).hidden = True
+        hidden_sheet.write(2, 1, "否")
+        hidden_sheet.write(2, 2, 1, serial_style)
+        hidden_sheet.write(2, 3, "名称C")
+        hidden_sheet.write(2, 4, 2000)
+        hidden_sheet.write(2, 5, 1)
+        hidden_sheet.visibility = 1
+        workbook.save(path)
+
+    def _make_hidden_header_only_xls(self, path):
+        xlwt = xls_support.xlwt
+        workbook = xlwt.Workbook(encoding="utf-8")
+        sheet = workbook.add_sheet("隐藏表头")
+        sheet.write(0, 0, "项目")
+        sheet.write(0, 1, "金额")
+        sheet.row(0).hidden = True
+        sheet.write(1, 0, "营业收入")
+        sheet.write(1, 1, 1234.567)
+        workbook.save(path)
+
+    def _cell_number_format(self, output, sheet_part, reference):
+        with zipfile.ZipFile(output) as archive:
+            styles = etree.fromstring(archive.read("xl/styles.xml"))
+            sheet = etree.fromstring(archive.read(sheet_part))
+        cell = next(node for node in sheet.iter(_M + "c") if node.get("r") == reference)
+        style_index = int(cell.get("s") or 0)
+        xf = styles.findall(f"{_M}cellXfs/{_M}xf")[style_index]
+        num_fmt_id = int(xf.get("numFmtId") or 0)
+        if num_fmt_id == 0:
+            return "General"
+        for node in styles.findall(f"{_M}numFmts/{_M}numFmt"):
+            if int(node.get("numFmtId")) == num_fmt_id:
+                return node.get("formatCode")
+        return "builtin:%d" % num_fmt_id
+
+    def test_hidden_marker_row_does_not_override_visible_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = os.path.join(directory, "隐藏行.xls")
+            output = os.path.join(directory, "隐藏行_已排版.xlsx")
+            self._make_hidden_marker_xls(source)
+            format_file(source, output)
+
+            for reference in ("C7", "C8", "C9"):
+                self.assertEqual(
+                    self._cell_number_format(output, "xl/worksheets/sheet1.xml", reference),
+                    "0_  ",
+                    reference,
+                )
+            for reference in ("F8", "F9", "G8", "G9"):
+                self.assertEqual(
+                    self._cell_number_format(output, "xl/worksheets/sheet1.xml", reference),
+                    "General",
+                    reference,
+                )
+
+            for reference in ("C2", "C3"):
+                self.assertEqual(
+                    self._cell_number_format(output, "xl/worksheets/sheet2.xml", reference),
+                    "0_  ",
+                    reference,
+                )
+            self.assertEqual(
+                self._cell_number_format(output, "xl/worksheets/sheet2.xml", "E3"),
+                "General",
+            )
+
+    def test_falls_back_to_hidden_header_when_no_visible_header_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = os.path.join(directory, "隐藏表头.xls")
+            output = os.path.join(directory, "隐藏表头_已排版.xlsx")
+            self._make_hidden_header_only_xls(source)
+            format_file(source, output)
+            self.assertEqual(
+                self._cell_number_format(output, "xl/worksheets/sheet1.xml", "B2"),
+                rules.get_target_number_format(),
+            )
 
 
 class FullSampleTests(unittest.TestCase):

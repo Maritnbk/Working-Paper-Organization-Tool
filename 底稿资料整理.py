@@ -62,7 +62,7 @@ RIGHT_MARGIN_CENTIMETERS = 1.5
 HEADER_MARGIN_CENTIMETERS = 0.8
 FOOTER_MARGIN_CENTIMETERS = 0.8
 _CENTIMETERS_PER_INCH = 2.54
-IDENTIFIER_KEYWORDS = ('序号', '编号', '代码', '编码', '行次', '行数', '栏次', '凭证号', '凭证字号', '字号', '发票号', '账号', '税号', '证件号', '身份证号', '邮编', '手机号', '电话号', '联系电话', '办公电话', '附注', '注释', '备注')
+IDENTIFIER_KEYWORDS = ('序号', '编号', '代码', '编码', '索引号', '索引', '页码', '页次', '行次', '行数', '栏次', '凭证号', '凭证字号', '字号', '发票号', '账号', '税号', '证件号', '身份证号', '邮编', '手机号', '电话号', '联系电话', '办公电话', '附注', '注释', '备注')
 NON_MONETARY_KEYWORDS = ('年度', '年份', '月份', '期间', '期数', '天数', '月数', '笔数', '张数', '人数', '户数', '套数', '件数', '份数', '数量', '电话', '手机', '会计年月', '会计期间', '分摊系数', '系数', '权重', '比例系数', '折旧年限', '使用年限', '摊销年限', '年限', '排名', '名次', '排序', '顺位')
 NON_MONETARY_SUFFIXES = ('分摊系数', '比例系数', '系数', '权重', '年限', '编码', '代码', '字号', '账号', '证件号', '税号', '期间', '年月')
 MONETARY_UNIT_LABELS = ('（元）', '（万元）', '(元)', '(万元)')
@@ -1260,6 +1260,7 @@ class SheetCell:
     text: Optional[str]
     number: Optional[float]
     has_formula: bool
+    hidden: bool = False
 
 @dataclass(frozen=True)
 class ColumnHeader:
@@ -1332,6 +1333,7 @@ def _read_rows(root: etree._Element, shared_strings: Sequence[str]) -> Tuple[She
     row_index = 0
     for row in ooxml.enumerate_analysis_rows(root):
         row_index = ooxml.resolve_row_index(row, row_index)
+        row_hidden = ooxml.is_true_attribute(row, 'hidden')
         column = 0
         for element in ooxml.enumerate_analysis_cells(row):
             column = ooxml.resolve_column_index(element, column)
@@ -1340,7 +1342,7 @@ def _read_rows(root: etree._Element, shared_strings: Sequence[str]) -> Tuple[She
             if not has_value:
                 continue
             last_row, last_column = merges.get((row_index, column), (row_index, column))
-            rows.setdefault(row_index, []).append(SheetCell(column, last_column, last_row, text, number, has_formula))
+            rows.setdefault(row_index, []).append(SheetCell(column, last_column, last_row, text, number, has_formula, row_hidden))
             min_row = min(min_row, row_index)
             min_column = min(min_column, column)
             max_row = max(max_row, last_row)
@@ -1396,17 +1398,20 @@ def _read_shared_string(index_text: Optional[str], shared_strings: Sequence[str]
 def _find_header_rows(rows: Dict[int, List[SheetCell]], bounds: SheetBounds, header_search_start_row: Optional[int]) -> Tuple[int, int]:
     search_start = max(bounds.min_row, header_search_start_row if header_search_start_row is not None else bounds.min_row)
     search_end = min(search_start + 9, bounds.max_row)
-    for row in range(search_start, search_end + 1):
-        cells = rows.get(row)
-        if not cells:
-            continue
-        candidate, _ = _is_header_candidate(rows, row, cells)
-        if not candidate:
-            continue
-        if _looks_like_pre_header_info_row(cells) and _has_later_strong_header_row(rows, row, search_end):
-            continue
-        header_limit = min(search_start + 5, bounds.max_row)
-        return (row, _extend_header(rows, row, header_limit, cells))
+    for include_hidden in (False, True):
+        for row in range(search_start, search_end + 1):
+            cells = rows.get(row)
+            if not cells:
+                continue
+            if not include_hidden and any((cell.hidden for cell in cells)):
+                continue
+            candidate, _ = _is_header_candidate(rows, row, cells)
+            if not candidate:
+                continue
+            if _looks_like_pre_header_info_row(cells) and _has_later_strong_header_row(rows, row, search_end):
+                continue
+            header_limit = min(search_start + 5, bounds.max_row)
+            return (row, _extend_header(rows, row, header_limit, cells))
     return (0, 0)
 
 def _is_header_candidate(rows: Dict[int, List[SheetCell]], row: int, cells: List[SheetCell]) -> Tuple[bool, bool]:
@@ -6284,9 +6289,20 @@ def _ensure_workbook_view(workbook_root: etree._Element, visible_sheet_index: in
     if views is None:
         views = etree.Element(qn('bookViews'))
         ooxml.insert_workbook_element_in_order(workbook_root, views)
-    if views.find(qn('workbookView')) is None:
+    view = views.find(qn('workbookView'))
+    if view is None:
         view = etree.SubElement(views, qn('workbookView'))
-        view.set('activeTab', str(visible_sheet_index))
+    sheets = workbook_root.find(qn('sheets'))
+    active = view.get('activeTab')
+    if active is not None and sheets is not None:
+        try:
+            active_index = int(active)
+        except ValueError:
+            active_index = -1
+        sheet_elements = sheets.findall(qn('sheet'))
+        if 0 <= active_index < len(sheet_elements) and (sheet_elements[active_index].get('state') or 'visible') == 'visible':
+            return
+    view.set('activeTab', str(visible_sheet_index))
 _ns_formatter = types.SimpleNamespace(BatchRunSummary=BatchRunSummary, Dict=Dict, FormattingError=FormattingError, List=List, Optional=Optional, Package=Package, PlannedFileOperation=PlannedFileOperation, Sequence=Sequence, SingleFileFormatResult=SingleFileFormatResult, Tuple=Tuple, _RewriteOutcome=_RewriteOutcome, _ensure_workbook_view=_ensure_workbook_view, _rewrite=_rewrite, analysis=_ns_analysis, dataclass=dataclass, etree=etree, format_file=format_file, layout=_ns_layout, number_format=_ns_number_format, ooxml=_ns_ooxml, os=os, planner=_ns_planner, printer_settings=_ns_printer_settings, qn=qn, remove_file=remove_file, replace_file=replace_file, row_height=_ns_row_height, rules=_ns_rules, run_batch=run_batch, shutil=shutil, styles=_ns_styles, tempfile=tempfile, text_block=_ns_text_block, text_overflow=_ns_text_overflow, theme=_ns_theme, validator=_ns_validator, xls_support=_ns_xls_support)
 
 # ============================================================================
@@ -6667,7 +6683,7 @@ def process_tasks(tasks: list[Task], cfg: PdfConfig, rotate_landscape: bool, dry
     return stats
 
 # ===== 整理器模块：version.py =====
-APP_VERSION = '1.2.2'
+APP_VERSION = '1.3.0'
 
 # ===== 整理器模块：updater.py =====
 import json
